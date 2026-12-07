@@ -1405,6 +1405,15 @@ class PI05Policy(PreTrainedPolicy):
                 f"(batch: {batch.keys()}) (image_features: {self.config.image_features})"
             )
 
+        # Training only: a sample loses one camera group with probability `camera_dropout`; the group is the
+        # wrist camera(s) with probability `wrist_dropout_prob`, else the other camera(s). Keyed by "is wrist".
+        camera_drop: dict[bool, Tensor] | None = None
+        if self.training and self.config.camera_dropout > 0:
+            bsize = batch[present_img_keys[0]].shape[0]
+            drop = torch.rand(bsize, device=device) < self.config.camera_dropout
+            pick_wrist = torch.rand(bsize, device=device) < self.config.wrist_dropout_prob
+            camera_drop = {True: drop & pick_wrist, False: drop & ~pick_wrist}
+
         # Preprocess image features present in the batch
         for key in present_img_keys:
             img = batch[key]
@@ -1462,9 +1471,9 @@ class PI05Policy(PreTrainedPolicy):
             pad_key = f"{key}_is_pad"
             if is_video and pad_key in batch:
                 mask = mask & ~batch[pad_key].to(device=device, dtype=torch.bool)
-            if self.training and self.config.wrist_camera_dropout > 0 and "wrist" in key:
-                keep = torch.rand(bsize, device=device) >= self.config.wrist_camera_dropout
-                mask = mask & (keep[:, None] if is_video else keep)
+            if camera_drop is not None:
+                lose = camera_drop["wrist" in key]
+                mask = mask & ~(lose[:, None] if is_video else lose)
             img_masks.append(mask)
 
         # Create image features not present in the batch as fully 0 padded images
