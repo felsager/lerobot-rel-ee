@@ -668,7 +668,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 if transform_on_consumer:
                     self._apply_image_transforms(item)
                 if self.task_paraphrases is not None:
-                    item["task"] = self.task_paraphrases(item["task"])
+                    self.task_paraphrases.apply(item)
                 self._state_offset += 1
                 yield item
             self._active_epoch = epoch + 1 if self.shuffle else 0

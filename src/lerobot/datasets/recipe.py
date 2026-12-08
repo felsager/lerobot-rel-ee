@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from lerobot.utils.constants import MESSAGES_RENDERED
+from lerobot.utils.constants import MESSAGES_RENDERED, PARAPHRASE_KEY
 
 MessageRole = Literal["user", "assistant", "system", "tool"]
 MessageStream = Literal["high_level", "low_level"]
@@ -279,7 +279,8 @@ def render_message_turns(
 
         message = {"role": turn.role}
         if turn.content is not None:
-            message["content"] = _render_content(turn.content, bindings)
+            # Paraphrases augment what the model reads; targets keep the canonical text.
+            message["content"] = _render_content(turn.content, bindings, use_paraphrase=not turn.target)
 
         if turn.tool_calls_from is not None:
             row = bindings.get(turn.tool_calls_from)
@@ -300,23 +301,28 @@ def render_message_turns(
     }
 
 
-def _render_content(content: str | list[dict[str, Any]], bindings: dict[str, Any]) -> Any:
+def _render_content(
+    content: str | list[dict[str, Any]], bindings: dict[str, Any], *, use_paraphrase: bool = False
+) -> Any:
     """Substitute bindings in text and multimodal message blocks."""
     if isinstance(content, str):
-        return _substitute(content, bindings)
+        return _substitute(content, bindings, use_paraphrase=use_paraphrase)
 
     rendered_blocks = []
     for block in content:
         rendered_block = copy.deepcopy(block)
         for key, value in rendered_block.items():
             if isinstance(value, str):
-                rendered_block[key] = _substitute(value, bindings)
+                rendered_block[key] = _substitute(value, bindings, use_paraphrase=use_paraphrase)
         rendered_blocks.append(rendered_block)
     return rendered_blocks
 
 
-def _substitute(template: str, bindings: dict[str, Any]) -> str:
-    """Replace ``${name}`` placeholders with their bound values."""
+def _substitute(template: str, bindings: dict[str, Any], *, use_paraphrase: bool = False) -> str:
+    """Replace ``${name}`` placeholders with their bound values.
+
+    With ``use_paraphrase``, a bound row's training-time ``paraphrase`` replaces its ``content``.
+    """
 
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -327,6 +333,8 @@ def _substitute(template: str, bindings: dict[str, Any]) -> str:
             return ""
         if isinstance(value, dict):
             content = value.get("content")
+            if use_paraphrase and value.get(PARAPHRASE_KEY):
+                content = value[PARAPHRASE_KEY]
             return "" if content is None else str(content)
         return str(value)
 

@@ -56,6 +56,8 @@ QUERY_TEXT = "query_text"
 LANGUAGE_PERSISTENT: Final = "language_persistent"
 LANGUAGE_EVENTS: Final = "language_events"
 MESSAGES_RENDERED = "messages_rendered"
+# Training-time reworded ``content`` of a language row; rendered only into non-target turns.
+PARAPHRASE_KEY: Final = "paraphrase"
 
 ROBOTS = "robots"
 TELEOPERATORS = "teleoperators"

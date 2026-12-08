@@ -66,6 +66,28 @@ def test_template_matching_escapes_literals_and_repeated_fields(tmp_path):
     assert augment(missing_punctuation) == missing_punctuation
 
 
+def test_apply_paraphrases_task_and_subtask_rows_only(tmp_path):
+    augment = TaskParaphrases(
+        write_bank(
+            tmp_path,
+            {SOURCE: ["carry the {object} to the marker."], "grasp the {object}": ["grab the {object}"]},
+        )
+    )
+    subtask = {"role": "assistant", "content": "grasp the red block", "style": "subtask", "timestamp": 0.0}
+    memory = {"role": "assistant", "content": "grasp the red block", "style": "memory", "timestamp": 0.0}
+    item = {"task": TASK, "language_persistent": [subtask, memory]}
+    augment.apply(item)
+    assert item["task"] == "carry the red block to the marker."
+    paraphrased, untouched = item["language_persistent"]
+    # Canonical content stays for targets; the drawn wording rides alongside it.
+    assert paraphrased == {**subtask, "paraphrase": "grab the red block"}
+    assert untouched is memory
+    assert "paraphrase" not in subtask  # the reader's rows are not mutated
+    unannotated = {"task": "a different instruction"}
+    augment.apply(unannotated)
+    assert unannotated == {"task": "a different instruction"}
+
+
 @pytest.mark.parametrize(
     "bank",
     [
@@ -266,3 +288,93 @@ def test_download_authentication_and_offline_errors_are_preserved(training_confi
     monkeypatch.setattr(factory, "hf_hub_download", Mock(side_effect=error))
     with pytest.raises(type(error), match=str(error)):
         make_dataset(training_config)
+
+
+GRASP = "grasp the {object}"
+PLACE = "place the {object} on the marker"
+
+
+def _annotate_subtasks(root: Path) -> None:
+    """Give every frame a two-subtask timeline: grasp from t=0, place from t=0.3."""
+    import pandas as pd
+
+    from lerobot.datasets.io_utils import load_info, write_info
+    from lerobot.datasets.language import language_feature_info
+    from lerobot.utils.constants import LANGUAGE_EVENTS, LANGUAGE_PERSISTENT
+
+    def row(content: str, timestamp: float) -> dict:
+        return {
+            "role": "assistant",
+            "content": content,
+            "style": "subtask",
+            "timestamp": timestamp,
+            "camera": None,
+            "tool_calls": None,
+        }
+
+    timeline = [row(GRASP.format(object="red block"), 0.0), row(PLACE.format(object="red block"), 0.3)]
+    for data_path in (root / "data").rglob("*.parquet"):
+        df = pd.read_parquet(data_path)
+        df[LANGUAGE_PERSISTENT] = [timeline] * len(df)
+        df[LANGUAGE_EVENTS] = [[] for _ in range(len(df))]
+        df.to_parquet(data_path)
+    info = load_info(root)
+    info.features.update(language_feature_info())
+    write_info(info, root)
+
+
+def test_fineart_recipe_paraphrases_inputs_but_not_planner_targets(training_config, monkeypatch):
+    """Dataset → paraphrases → FineART's default recipe.
+
+    The task and the action prompt's subtask take the drawn wordings; the planner's
+    subtask target stays canonical, so generation learns one wording per subtask.
+    """
+    from lerobot.datasets.recipe import TrainingRecipe
+    from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig
+    from lerobot.processor import TransitionKey
+    from lerobot.processor.converters import batch_to_transition
+    from lerobot.processor.render_messages_processor import RenderTrainingMessagesStep
+    from lerobot.utils.constants import MESSAGES_RENDERED
+
+    root = Path(training_config.dataset.root)
+    _annotate_subtasks(root)
+    write_bank(
+        root / "meta",
+        {
+            SOURCE: REPLACEMENTS,
+            GRASP: [GRASP, "grab the {object}"],
+            PLACE: [PLACE, "set the {object} down on the marker"],
+        },
+    )
+    dataset = make_dataset(training_config)
+    blend = TrainingRecipe.from_dict(FineARTVLAConfig(device="cpu").recipe).blend
+    planner = RenderTrainingMessagesStep(blend["high_level_subtask"])
+    actor = RenderTrainingMessagesStep(blend["low_level_execution"])
+
+    def render(step: RenderTrainingMessagesStep, item: dict) -> list[dict]:
+        out = step(batch_to_transition(item))
+        return out[TransitionKey.COMPLEMENTARY_DATA][MESSAGES_RENDERED]
+
+    monkeypatch.setattr(random, "choice", lambda values: values[-1])
+    task = REPLACEMENTS[-1].format(object="red block")
+    cases = (
+        (1, "grasp the red block", "grab the red block"),
+        (4, "place the red block on the marker", "set the red block down on the marker"),
+    )
+    for frame, canonical_subtask, drawn_subtask in cases:
+        item = dataset[frame]
+        planner_messages = render(planner, item)
+        assert [m["content"] for m in planner_messages] == [task, canonical_subtask]
+        assert [m["role"] for m in planner_messages] == ["user", "assistant"]
+        assert [m["content"] for m in render(actor, item)] == [drawn_subtask]
+
+    # Each load redraws: canonical wordings come back when the first variant is drawn.
+    monkeypatch.setattr(random, "choice", lambda values: values[0])
+    item = dataset[1]
+    assert [m["content"] for m in render(planner, item)] == [TASK, "grasp the red block"]
+    assert [m["content"] for m in render(actor, item)] == ["grasp the red block"]
+
+    # Without the flag, the renderer sees the stored annotations unchanged.
+    training_config.dataset.paraphrases = False
+    canonical = make_dataset(training_config)[4]
+    assert [m["content"] for m in render(actor, canonical)] == ["place the red block on the marker"]
