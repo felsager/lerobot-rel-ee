@@ -6,13 +6,15 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
-"""Optional task paraphrases loaded from a dataset metadata JSON template bank."""
+"""Optional task and subtask paraphrases loaded from a dataset metadata JSON template bank."""
 
 import json
 import random
 import re
 from pathlib import Path
 from string import Formatter
+
+from lerobot.utils.constants import LANGUAGE_PERSISTENT, PARAPHRASE_KEY
 
 
 def _compile_template(template: str) -> tuple[re.Pattern[str], set[str]]:
@@ -74,3 +76,20 @@ class TaskParaphrases:
                 self._cache[task] = ()
         variants = self._cache[task]
         return random.choice(variants) if variants else task
+
+    def apply(self, item: dict) -> None:
+        """Paraphrase an item's task and attach a drawn paraphrase to each subtask row.
+
+        Subtask rows keep their canonical ``content``: recipes render the paraphrase only
+        into turns the model reads, so a planner still learns one wording per subtask.
+        Each wording is sampled on its own.
+        """
+        item["task"] = self(item["task"])
+        rows = item.get(LANGUAGE_PERSISTENT)
+        if rows:
+            item[LANGUAGE_PERSISTENT] = [
+                {**row, PARAPHRASE_KEY: self(row["content"])}
+                if row.get("style") == "subtask" and row.get("content")
+                else row
+                for row in rows
+            ]

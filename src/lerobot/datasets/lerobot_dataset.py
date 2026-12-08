@@ -605,14 +605,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         item = self._ensure_reader().get_item(idx)
         if self.task_paraphrases is not None:
-            item["task"] = self.task_paraphrases(item["task"])
+            self.task_paraphrases.apply(item)
         return item
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
         items = self._ensure_reader().get_items(list(indices))
         if self.task_paraphrases is not None:
             for item in items:
-                item["task"] = self.task_paraphrases(item["task"])
+                self.task_paraphrases.apply(item)
         return items
 
     def select_columns(self, column_names: str | list[str]):
