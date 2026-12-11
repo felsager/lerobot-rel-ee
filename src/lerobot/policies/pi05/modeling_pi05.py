@@ -660,7 +660,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
         self.gradient_checkpointing_enabled = True
-        self.paligemma_with_expert.paligemma.model.language_model.gradient_checkpointing = True
+        # Setting the flag on the model alone leaves its layers unchecked when the prefix runs without a suffix.
+        self.paligemma_with_expert.paligemma.model.language_model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
         vision_tower = self.paligemma_with_expert.paligemma.model.vision_tower
         if self.use_hf_vision_checkpointing_api:
             vision_tower.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -672,7 +675,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     def gradient_checkpointing_disable(self):
         """Disable gradient checkpointing."""
         self.gradient_checkpointing_enabled = False
-        self.paligemma_with_expert.paligemma.model.language_model.gradient_checkpointing = False
+        self.paligemma_with_expert.paligemma.model.language_model.gradient_checkpointing_disable()
         vision_tower = self.paligemma_with_expert.paligemma.model.vision_tower
         if self.use_hf_vision_checkpointing_api:
             vision_tower.gradient_checkpointing_disable()
