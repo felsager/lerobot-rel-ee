@@ -16,10 +16,12 @@
 import contextlib
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from pprint import pformat
 from typing import Literal, cast
 
+import numpy as np
 import torch
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import RemoteEntryNotFoundError
@@ -28,6 +30,7 @@ from lerobot.configs import PreTrainedConfig
 from lerobot.configs.rewards import RewardModelConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets.compute_rel_ee_stats import load_or_compute_relative_ee_stats
+from lerobot.streaming.episode_parquet import EpisodeParquetReader
 from lerobot.transforms import ImageTransforms
 from lerobot.utils.constants import (
     ACTION,
@@ -123,8 +126,11 @@ def resolve_delta_timestamps(
 def _validate_relative_ee_dataset(cfg: TrainPipelineConfig, ds_meta: LeRobotDatasetMetadata) -> None:
     if cfg.trainable_config.type not in {"act", "smolvla", "pi05", "fineart_vla"}:
         raise ValueError("Relative EE training is supported for ACT, SmolVLA, π0.5, and FineART-VLA")
-    if cfg.dataset.streaming:
-        raise ValueError("Relative EE statistics require a non-streaming dataset")
+    if cfg.dataset.streaming and cfg.dataset.eval_split > 0.0:
+        raise ValueError(
+            "Relative EE with dataset.streaming=true requires dataset.eval_split=0: "
+            "the train/eval split builds map-style datasets"
+        )
     action_feature = ds_meta.features.get(ACTION)
     action_shape = None if action_feature is None else tuple(action_feature["shape"])
     if action_shape != (8,):
@@ -133,8 +139,40 @@ def _validate_relative_ee_dataset(cfg: TrainPipelineConfig, ds_meta: LeRobotData
         )
 
 
+def _streaming_relative_ee_columns(
+    dataset: StreamingLeRobotDataset, max_workers: int = 16
+) -> dict[str, np.ndarray]:
+    """Read the action, state and episode index of the selected episodes, in episode order."""
+    keys = (ACTION, OBS_STATE, "episode_index")
+    reader = EpisodeParquetReader(dataset._data_root, columns=keys, token=dataset._streaming_io_token)
+    episodes = sorted(int(ep) for ep in dataset._selected_episodes)
+    logger.info("Reading relative EE columns of %d streaming episodes (no video)", len(episodes))
+
+    def read(episode_index: int):
+        return reader.read_episode(
+            dataset.meta.get_data_file_path(episode_index),
+            episode_index=episode_index,
+            expected_rows=dataset._episode_frame_count(episode_index),
+        )
+
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="lerobot-rel-ee") as pool:
+        tables = list(pool.map(read, episodes))
+
+    columns: dict[str, list[np.ndarray]] = {key: [] for key in keys}
+    for table in tables:
+        for key in (ACTION, OBS_STATE):
+            array = table.column(key).combine_chunks()
+            columns[key].append(array.flatten().to_numpy(zero_copy_only=False).reshape(len(array), -1))
+        columns["episode_index"].append(table.column("episode_index").to_numpy())
+    return {
+        ACTION: np.concatenate(columns[ACTION]).astype(np.float32, copy=False),
+        OBS_STATE: np.concatenate(columns[OBS_STATE]).astype(np.float32, copy=False),
+        "episode_index": np.concatenate(columns["episode_index"]).astype(np.int64, copy=False),
+    }
+
+
 def _prepare_relative_ee_stats(
-    dataset: LeRobotDataset,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
     chunk_size: int,
     stats: dict | None = None,
     rot_repr: RotationRepresentation = RotationRepresentation.rot6d,
@@ -142,7 +180,9 @@ def _prepare_relative_ee_stats(
 ) -> dict:
     derived_stats = (
         load_or_compute_relative_ee_stats(
-            dataset.hf_dataset,
+            _streaming_relative_ee_columns(dataset)
+            if isinstance(dataset, StreamingLeRobotDataset)
+            else dataset.hf_dataset,
             chunk_size,
             cache_dir=dataset.root / "meta" / "relative_ee_stats",
             rot_repr=rot_repr,

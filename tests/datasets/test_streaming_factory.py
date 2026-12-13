@@ -8,19 +8,23 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+import shutil
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.datasets import factory
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import is_bucket_root
 from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
+from lerobot.utils.rotation_representations import RotationRepresentation
 from tests.fixtures.constants import DUMMY_REPO_ID
 
 
@@ -196,3 +200,51 @@ def test_is_bucket_root() -> None:
         is_bucket_root("owner/data", "hf://buckets/owner/data/sub")
     with pytest.raises(ValueError, match="does not match repo_id"):
         is_bucket_root("owner/data", "hf://buckets/owner/other")
+
+
+def _ee_poses(rng: np.random.Generator, n: int) -> np.ndarray:
+    quat = rng.normal(size=(n, 4))
+    quat /= np.linalg.norm(quat, axis=1, keepdims=True)
+    return np.concatenate([rng.normal(size=(n, 3)), quat, rng.uniform(size=(n, 1))], 1).astype(np.float32)
+
+
+@pytest.mark.parametrize("episodes", [None, [0, 2, 3, 6]])
+def test_streaming_relative_ee_stats_match_map_style(tmp_path: Path, episodes: list[int] | None) -> None:
+    root = tmp_path / "rel_ee"
+    rng = np.random.default_rng(0)
+    ee_feature = {"shape": (8,), "dtype": "float32", "names": ["x", "y", "z", "qx", "qy", "qz", "qw", "g"]}
+    writer = LeRobotDataset.create(
+        "local/rel_ee",
+        fps=10,
+        root=root,
+        features={"action": ee_feature, "observation.state": ee_feature},
+        use_videos=False,
+    )
+    for _ in range(7):
+        n = int(rng.integers(20, 60))
+        actions, states = _ee_poses(rng, n), _ee_poses(rng, n)
+        for i in range(n):
+            writer.add_frame({"action": actions[i], "observation.state": states[i], "task": "t"})
+        writer.save_episode()
+    writer.finalize()
+
+    chunk_size = 10
+    rot_repr = RotationRepresentation.rot6d
+    map_style = LeRobotDataset("local/rel_ee", root=root, episodes=episodes)
+    expected = factory._prepare_relative_ee_stats(map_style, chunk_size, rot_repr=rot_repr)
+    cache_dir = root / "meta" / "relative_ee_stats"
+    cached = sorted(cache_dir.iterdir())
+    for path in cached:
+        if path.is_dir():
+            shutil.rmtree(path)  # force the streaming path to recompute
+
+    streaming = StreamingLeRobotDataset("local/rel_ee", root=root, episodes=episodes, shuffle=False)
+    actual = factory._prepare_relative_ee_stats(streaming, chunk_size, rot_repr=rot_repr)
+
+    # Both paths hash the same rows in the same order, so they share one cache entry.
+    assert sorted(p.name for p in cache_dir.iterdir()) == [p.name for p in cached]
+    for key in ("action", "observation.state"):
+        assert expected[key].keys() == actual[key].keys()
+        for name in expected[key]:
+            np.testing.assert_allclose(actual[key][name], expected[key][name], err_msg=f"{key}.{name}")
+    assert streaming.meta.stats["action"]["mean"].shape == (10,)
