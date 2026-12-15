@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import re
 from unittest.mock import patch
 
@@ -253,3 +254,53 @@ def test_record_loop_without_a_teleoperator_paces_and_terminates():
 
     # 0.1 s at 30 Hz is 3 ticks; the upper bound is what proves the phase was paced.
     assert 1 <= calls <= 6
+
+
+@pytest.mark.parametrize(
+    "phase, button, episodes", [(0, True, 1), (1, True, 1), (0, False, 0), (1, False, 0)]
+)
+def test_record_teleoperators_stop_button_saves_the_episode(tmp_path, phase, button, episodes):
+    # Phase 0 records the episode, phase 1 is the reset after it. Ctrl+C still discards the episode.
+    cfg = RecordConfig(
+        robot=MockRobotConfig(),
+        teleop=MockTeleopConfig(),
+        dataset=DatasetRecordConfig(
+            repo_id=DUMMY_REPO_ID,
+            single_task="Dummy task",
+            root=tmp_path / "record",
+            num_episodes=3,
+            episode_time_s=0.2,
+            reset_time_s=0.2,
+            push_to_hub=False,
+        ),
+        play_sounds=False,
+    )
+    phases = []
+
+    def loop(*args, teleop, **kwargs):
+        if len(phases) == phase:
+            real_get_action, calls = teleop.get_action, []
+
+            def get_action():
+                calls.append(None)
+                if len(calls) == 3:
+                    teleop.stop_requested = button
+                    raise KeyboardInterrupt
+                return real_get_action()
+
+            teleop.get_action = get_action
+        phases.append(None)
+        record_loop(*args, teleop=teleop, **kwargs)
+
+    with patch("lerobot.scripts.lerobot_record.record_loop", loop):
+        if button:
+            record(cfg)
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                record(cfg)
+
+    assert len(phases) == phase + 1
+    info = json.loads((tmp_path / "record" / "meta" / "info.json").read_text())
+    assert info["total_episodes"] == episodes
+    if button and phase == 0:
+        assert info["total_frames"] == 2

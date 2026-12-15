@@ -45,6 +45,10 @@ class Teleoperator(abc.ABC):
     config_class: builtins.type[TeleoperatorConfig]
     name: str
 
+    # A device with a stop button sets this when it is pressed, and raises KeyboardInterrupt from
+    # `get_action`. `lerobot-record` then ends like the `q` key: it saves the episode and uploads.
+    stop_requested: bool = False
+
     def __init__(self, config: TeleoperatorConfig):
         self.id = config.id
         self.calibration_dir = (

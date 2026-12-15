@@ -155,7 +155,7 @@ from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
 from lerobot.utils.import_utils import register_third_party_plugins
-from lerobot.utils.keyboard_input import init_keyboard_listener
+from lerobot.utils.keyboard_input import apply_recording_control, init_keyboard_listener
 from lerobot.utils.utils import (
     init_logging,
     log_say,
@@ -317,7 +317,13 @@ def record_loop(
         with timer.section("teleop"):
             # Get action from teleop
             if isinstance(teleop, Teleoperator):
-                act = teleop.get_action()
+                try:
+                    act = teleop.get_action()
+                except KeyboardInterrupt:
+                    if not teleop.stop_requested:
+                        raise  # Ctrl+C, not the device's stop button.
+                    apply_recording_control("esc", events)
+                    continue
                 if robot.name == "unitree_g1":
                     teleop.send_feedback(obs)
 

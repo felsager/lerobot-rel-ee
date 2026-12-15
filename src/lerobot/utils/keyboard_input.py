@@ -158,7 +158,8 @@ def apply_recording_control(control: str, events: dict) -> None:
 
     Centralizes the mapping so the ``pynput`` and terminal backends behave
     identically. ``control`` is one of ``"right"`` (end the loop early), ``"left"``
-    (re-record the last episode), or ``"esc"`` (stop recording).
+    (re-record the last episode), or ``"esc"`` (stop recording). A teleoperator's stop button
+    also applies ``"esc"``.
     """
     if control == "right":
         print("Right arrow key pressed. Exiting loop...")
@@ -168,7 +169,7 @@ def apply_recording_control(control: str, events: dict) -> None:
         events["rerecord_episode"] = True
         events["exit_early"] = True
     elif control == "esc":
-        print("Escape key pressed. Stopping data recording...")
+        print("Stop pressed. Stopping data recording...")
         events["stop_recording"] = True
         events["exit_early"] = True
 
