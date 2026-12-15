@@ -55,6 +55,27 @@ def test_extract_path_fields_from_yaml():
     _config_yaml_overrides.clear()
 
 
+def test_extract_path_fields_resolves_includes(tmp_path):
+    """Configs may share settings through draccus's `!include`, relative to the including file."""
+    (tmp_path / "common").mkdir()
+    (tmp_path / "common" / "robot.yaml").write_text("fps: 30\nmax_speed: 0.1\n")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "robot:\n  <<: !include common/robot.yaml\n  max_speed: 2.0\npolicy:\n  path: lerobot/smolvla_base\n"
+    )
+
+    _config_path_args.clear()
+    _config_yaml_overrides.clear()
+    cleaned_path = extract_path_fields_from_config(str(config_path), ["policy"])
+
+    assert _config_path_args["policy"] == "lerobot/smolvla_base"
+    with open(cleaned_path) as f:
+        assert yaml.safe_load(f) == {"robot": {"fps": 30, "max_speed": 2.0}}
+
+    _config_path_args.clear()
+    _config_yaml_overrides.clear()
+
+
 def test_extract_path_fields_from_json():
     """Test that policy.path is extracted from a JSON config and the policy
     block is removed entirely."""

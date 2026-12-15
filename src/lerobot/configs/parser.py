@@ -28,6 +28,7 @@ from typing import Any, TypeVar, cast
 import draccus
 import yaml
 from draccus.help_formatter import SimpleHelpFormatter
+from draccus.parsers.yaml_loader import SafeLoaderWithInclusion
 from draccus.utils import DecodingError
 from draccus.wrappers import DataclassWrapper
 from draccus.wrappers.choice_wrapper import ChoiceWrapper, UnionWrapper
@@ -349,7 +350,8 @@ def extract_path_fields_from_config(config_path: str, path_fields: list[str]) ->
 
     if suffix in (".yaml", ".yml"):
         with open(config_file) as f:
-            config_data = yaml.safe_load(f)
+            # As draccus reads it, so that `!include other.yaml` works here too.
+            config_data = yaml.load(f, SafeLoaderWithInclusion)  # nosec B506
     elif suffix == ".json":
         with open(config_file) as f:
             config_data = json.load(f)
