@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Unpack
+from typing import TYPE_CHECKING, Any, NamedTuple, Unpack
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file
-from torch import Tensor
+from safetensors.torch import load_file, load_model as load_model_as_safetensor
+from torch import Tensor, nn
 from torch.nn import functional
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
@@ -41,6 +41,7 @@ from lerobot.utils.constants import (
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_CAUSAL_MARKS,
     OBS_LANGUAGE_TOKENS,
+    PART_PROGRESS,
 )
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import (
@@ -54,8 +55,10 @@ from ..common.vla_utils import make_att_2d_masks
 from ..pi05.modeling_pi05 import (
     PI05Policy,
     PI05Pytorch,
+    get_gemma_config,
 )
 from ..pretrained import RTCActionSelectKwargs
+from ..rtc.modeling_rtc import RTCProcessor
 from ..utils import log_model_loading_keys
 from .configuration_fineart_vla import FineARTVLAConfig
 from .processor_fineart_vla import (  # noqa: F401
@@ -108,6 +111,15 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
     use_typed_attention_masks = True
     use_on_device_suffix_mask = True
     precompute_denoise_times = True
+
+    def __init__(self, config: FineARTVLAConfig, rtc_processor: RTCProcessor | None = None) -> None:
+        super().__init__(config, rtc_processor)
+        if config.progress_loss_weight > 0:
+            width = get_gemma_config(config.paligemma_variant).width
+            # Unit scale: below the token embeddings (about 6), so that it can still move at the VLM's learning
+            # rate, but not so small that its gradient dominates the global gradient clipping.
+            self.progress_query = nn.Parameter(torch.randn(width))
+            self.progress_head = nn.Linear(width, 1)
 
     def forward(
         self,
@@ -265,6 +277,8 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
 # uses 1024 BPE codes; text generation must mask any that map below the <loc> range.
 _FAST_ACTION_VOCAB_SIZE = 1024
 
+
+_PROGRESS_KEYS = ("model.progress_query", "model.progress_head.")
 
 _HF_KERNELS_ENABLED = False
 
@@ -431,6 +445,35 @@ def _shifted_lin_ce(
     return _lin_ce_flat(flat_hidden, lm_head_weight, flat_labels, z_loss_weight, compiled=compiled)
 
 
+class _SupervisedPrefix(NamedTuple):
+    """Embedded ``[images, language, FAST tokens, progress query]``; the last two only when trained."""
+
+    embs: Tensor
+    pad: Tensor
+    att: Tensor
+    non_fast_len: int
+    fast_len: int
+    query_visible: Tensor | None  # (B, prefix) tokens the progress query may read
+
+
+def _isolate_progress_query(
+    att_2d: Tensor | None, position_ids: Tensor, query_visible: Tensor | None
+) -> None:
+    """Let the progress query (last prefix token) read only its visible tokens, in place.
+
+    Its position follows the tokens it can read, as at inference: counting the target and FAST tokens
+    would reveal the length of the answer. Nothing before it can read it (its autoregressive mark), and
+    the callers hide it from the action tokens together with the FAST tokens.
+    """
+    if query_visible is None:
+        return
+    prefix_len = query_visible.shape[1]
+    if att_2d is not None:  # FlexAttention builds its own masks
+        att_2d[:, prefix_len - 1] = False
+        att_2d[:, prefix_len - 1, :prefix_len] = query_visible
+    position_ids[:, prefix_len - 1] = query_visible.sum(dim=1) - 1
+
+
 def _mark_target_span_causal(
     prefix_att_masks: Tensor, text_labels: Tensor, lang_start: int, lang_end: int
 ) -> Tensor:
@@ -559,22 +602,26 @@ class _FlexMaskBuilder:
     def __init__(self):
         self._key = None
 
-    def build(self, prefix_pad, prefix_att, non_fast_prefix_len, k, chunk):
+    def build(self, prefix_pad, prefix_att, non_fast_prefix_len, k, chunk, query_visible=None):
         _, create_bm = _get_flex_fns(prefix_pad.device)
         b, p = prefix_pad.shape
         a = k * chunk
         device = prefix_pad.device
-        key = (b, p, a, int(non_fast_prefix_len), device)
+        key = (b, p, a, int(non_fast_prefix_len), query_visible is not None, device)
         if self._key != key:
             self._key = key
             self._pad = torch.empty(b, p, dtype=torch.bool, device=device)
             self._cum = torch.empty(b, p, dtype=torch.long, device=device)
-            pad, cum = self._pad, self._cum
+            self._visible = torch.empty(b, p, dtype=torch.bool, device=device)
+            pad, cum, visible = self._pad, self._cum, self._visible
             nf = int(non_fast_prefix_len)
+            has_query = query_visible is not None
 
             def vlm_rows(bi, h, q_idx, kv_idx):
                 kv_p = kv_idx.clamp(max=p - 1)
                 ok = (cum[bi, kv_p] <= cum[bi, q_idx]) & pad[bi, kv_p] & pad[bi, q_idx]
+                if has_query:
+                    ok = torch.where(q_idx == p - 1, visible[bi, kv_p], ok)
                 return (kv_idx < p) & ok
 
             def action_rows(bi, h, q_idx, kv_idx):
@@ -587,6 +634,8 @@ class _FlexMaskBuilder:
 
         self._pad.copy_(prefix_pad)
         self._cum.copy_(torch.cumsum(prefix_att.to(torch.long), dim=1))
+        if query_visible is not None:
+            self._visible.copy_(query_visible)
         s = p + a
         bm_vlm = create_bm(self._vlm_mod, B=b, H=None, Q_LEN=p, KV_LEN=s, device=device)
         bm_action = create_bm(self._action_mod, B=b, H=None, Q_LEN=a, KV_LEN=s, device=device)
@@ -780,34 +829,65 @@ class FineARTVLAPolicy(PI05Policy):
         batch: dict[str, Tensor],
         reduction: str = "mean",
     ) -> tuple[Tensor, dict]:
-        """Compute the enabled flow, text and FAST training losses."""
+        """Compute the enabled flow, text, FAST and progress training losses."""
         if reduction not in {"mean", "none"}:
             raise ValueError(f"Unsupported loss reduction: {reduction!r}")
-        text_labels = batch.get("text_labels")
-        predict_actions_t = batch.get("predict_actions")
-
         # Delegate only unannotated batches; PI0.5 ignores recipe action-routing masks.
         if (
-            text_labels is None
-            and predict_actions_t is None
+            batch.get("text_labels") is None
+            and batch.get("predict_actions") is None
             and not getattr(self.config, "enable_fast_action_loss", False)
         ):
             return super().forward(batch, reduction=reduction)
 
+        losses = self._compute_losses(batch, reduction)
+        weights = self.loss_weights
+        # The shared MetricsTracker accepts Python scalars, not detached tensors.
+        # Transfer the small metric vector once so flow/text losses are not dropped.
+        loss_dict: dict[str, Any] = {f"{name}_loss": loss.detach().mean() for name, loss in losses.items()}
+        terms = [weights[name] * loss for name, loss in losses.items()]
+        total = sum(terms[1:], start=terms[0])
+        loss_dict["loss"] = total.detach().mean()
+        values = torch.stack(list(loss_dict.values())).tolist()
+        return total, dict(zip(loss_dict, values, strict=True))
+
+    @property
+    def loss_weights(self) -> dict[str, float]:
+        """Weight of every enabled training loss."""
+        weights = {
+            "flow": self.config.flow_loss_weight,
+            "text": self.config.text_loss_weight,
+            "fast_action": self.config.fast_action_loss_weight * self.config.enable_fast_action_loss,
+            "progress": self.config.progress_loss_weight,
+        }
+        return {name: weight for name, weight in weights.items() if weight > 0}
+
+    def weighted_losses(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """The weighted losses ``forward`` sums, separately; only those this batch can train."""
+        weights = self.loss_weights
+        return {name: weights[name] * loss for name, loss in self._compute_losses(batch, "mean").items()}
+
+    def shared_vlm_parameters(self) -> list[nn.Parameter]:
+        """Trainable VLM weights every loss can reach: no token embeddings or LM head."""
+        vlm = self.model.paligemma_with_expert.paligemma.model
+        modules = (
+            vlm.vision_tower,
+            vlm.multi_modal_projector,
+            vlm.language_model.layers,
+            vlm.language_model.norm,
+        )
+        return [param for module in modules for param in module.parameters() if param.requires_grad]
+
+    def _compute_losses(self, batch: dict[str, Tensor], reduction: str) -> dict[str, Tensor]:
+        """Unweighted training losses that are enabled and that this batch has samples for."""
+        predict_actions_t = batch.get("predict_actions")
+        weights = self.loss_weights
         # Compute the host-side action-routing decision once for both flow and FAST.
         predict_any = predict_actions_t is None or bool(predict_actions_t.any().item())
-        run_flow = self.config.flow_loss_weight > 0 and predict_any
-        run_text = self.config.text_loss_weight > 0 and text_labels is not None
+        run_flow = "flow" in weights and predict_any
+        run_fast = "fast_action" in weights and predict_any
+        text_labels = batch.get("text_labels") if "text" in weights else None
 
-        loss_dict: dict[str, Any] = {}
-        total: Tensor | None = None
-
-        # Decide which losses fire this step.
-        run_fast = (
-            getattr(self.config, "enable_fast_action_loss", False)
-            and self.config.fast_action_loss_weight > 0
-            and predict_any
-        )
         action_tokens = action_mask = action_code_mask = None
         if run_fast:
             action_tokens = batch.get(ACTION_TOKENS)
@@ -828,45 +908,7 @@ class FineARTVLAPolicy(PI05Policy):
                     f"required batch keys: {missing}."
                 )
 
-        # Flow uses one fused prefix/suffix pass; text-only batches skip the suffix.
-        if run_flow:
-            flow_loss, text_loss, fast_loss = self._compute_all_losses_fused(
-                batch,
-                text_labels=text_labels if run_text else None,
-                action_tokens=action_tokens if run_fast else None,
-                action_mask=action_mask if run_fast else None,
-                action_code_mask=action_code_mask if run_fast else None,
-                predict_actions_t=predict_actions_t,
-                reduction=reduction,
-            )
-            loss_dict["flow_loss"] = flow_loss.detach().mean()
-            total = self.config.flow_loss_weight * flow_loss
-            if text_loss is not None:
-                loss_dict["text_loss"] = text_loss.detach().mean()
-                total = total + self.config.text_loss_weight * text_loss
-            if fast_loss is not None:
-                loss_dict["fast_action_loss"] = fast_loss.detach().mean()
-                total = total + self.config.fast_action_loss_weight * fast_loss
-        elif run_text or run_fast:
-            text_loss, fast_loss = self._compute_text_and_fast_loss(
-                batch,
-                text_labels=text_labels if run_text else None,
-                action_tokens=action_tokens if run_fast else None,
-                action_mask=action_mask if run_fast else None,
-                action_code_mask=action_code_mask if run_fast else None,
-                predict_actions_t=predict_actions_t,
-                reduction=reduction,
-            )
-            if text_loss is not None:
-                loss_dict["text_loss"] = text_loss.detach().mean()
-                weighted = self.config.text_loss_weight * text_loss
-                total = weighted if total is None else total + weighted
-            if fast_loss is not None:
-                loss_dict["fast_action_loss"] = fast_loss.detach().mean()
-                weighted = self.config.fast_action_loss_weight * fast_loss
-                total = weighted if total is None else total + weighted
-
-        if total is None:
+        if not run_flow and not run_fast and text_labels is None:
             # Both flow and text disabled — make this an obvious bug
             # rather than a silent zero loss.
             raise RuntimeError(
@@ -875,11 +917,103 @@ class FineARTVLAPolicy(PI05Policy):
                 "nothing to train."
             )
 
-        # The shared MetricsTracker accepts Python scalars, not detached tensors.
-        # Transfer the small metric vector once so flow/text losses are not dropped.
-        loss_dict["loss"] = total.detach().mean()
-        values = torch.stack(list(loss_dict.values())).tolist()
-        return total, dict(zip(loss_dict, values, strict=True))
+        # Flow-only KI steps have no live gradient path through the prefix.
+        suppress_prefix_grads = (
+            run_flow and text_labels is None and not run_fast and self.config.knowledge_insulation
+        )
+        prefix = self._embed_supervised_prefix(
+            batch,
+            text_labels,
+            action_tokens,
+            action_mask,
+            suppress_prefix_grads=suppress_prefix_grads,
+        )
+
+        losses: dict[str, Tensor] = {}
+        # Flow uses one fused prefix/suffix pass; text-only batches skip the suffix.
+        if run_flow:
+            # Amortized flow reuses one VLM prefix across fresh denoising targets.
+            run_prefix_and_flow = (
+                self._amortized_prefix_and_flow
+                if self.config.flow_num_repeats > 1
+                else self._combined_prefix_and_flow
+            )
+            prefix_out, losses["flow"] = run_prefix_and_flow(
+                self.prepare_action(batch),
+                prefix,
+                predict_actions_t,
+                suppress_prefix_grads=suppress_prefix_grads,
+                reduction=reduction,
+            )
+        else:
+            prefix_out = self._run_prefix(prefix)
+
+        if prefix.query_visible is not None:
+            losses["progress"] = self._progress_loss(prefix_out[:, -1], text_labels, batch, reduction)
+            prefix_out = prefix_out[:, :-1]
+        text_loss, fast_loss = self._prefix_ce_losses(
+            prefix_out,
+            text_labels,
+            action_tokens,
+            action_code_mask,
+            prefix.fast_len,
+            predict_actions_t,
+            reduction,
+        )
+        if text_loss is not None:
+            losses["text"] = text_loss
+        if fast_loss is not None:
+            losses["fast_action"] = fast_loss
+        return {name: losses[name] for name in weights if name in losses}
+
+    def _run_prefix(self, prefix: _SupervisedPrefix) -> Tensor:
+        """VLM hidden states of the prefix, without action tokens."""
+        att_2d = make_att_2d_masks(prefix.pad, prefix.att)
+        position_ids = torch.cumsum(prefix.pad, dim=1) - 1
+        _isolate_progress_query(att_2d, position_ids, prefix.query_visible)
+        backbone = self.model.paligemma_with_expert
+        # As in select_message: the embeddings may be fp32 while the SDPA queries are bf16.
+        dtype = backbone.paligemma.model.language_model.layers[0].self_attn.q_proj.weight.dtype
+        (vlm_out, _), _ = backbone.forward(
+            attention_mask=self.model._prepare_attention_masks_4d(att_2d, dtype=dtype),
+            position_ids=position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix.embs, None],
+            use_cache=False,
+        )
+        if vlm_out is None:
+            raise RuntimeError("FineART-VLA prefix: VLM forward returned no hidden states.")
+        return vlm_out
+
+    def _progress_loss(
+        self, query_hidden: Tensor, text_labels: Tensor | None, batch: dict[str, Tensor], reduction: str
+    ) -> Tensor:
+        """Progress MSE over the samples with a text target.
+
+        The others are prompted with the subtask, which gives the progress away.
+        """
+        target = batch.get(PART_PROGRESS)
+        if target is None or text_labels is None:
+            raise ValueError(
+                f"progress_loss_weight > 0 needs the dataset column {PART_PROGRESS!r} and text labels."
+            )
+        progress = self._progress(query_hidden)
+        per_sample = functional.mse_loss(progress, target.view(-1).to(progress.dtype), reduction="none")
+        return _reduce_action_loss(per_sample, (text_labels != -100).any(dim=1), reduction)
+
+    def _progress(self, query_hidden: Tensor) -> Tensor:
+        head = self.model.progress_head
+        return torch.sigmoid(head(query_hidden.to(head.weight.dtype)).float()).squeeze(-1)
+
+    @torch.no_grad()
+    def predict_progress(self, batch: dict[str, Tensor]) -> Tensor:
+        """(B,) progress in [0, 1] of the part the prompt names; prompt as for subtask generation."""
+        if self.config.progress_loss_weight <= 0:
+            raise ValueError("This checkpoint has no progress head (progress_loss_weight=0).")
+        self.eval()
+        no_target = torch.full_like(batch[OBS_LANGUAGE_TOKENS], -100)
+        prefix = self._embed_supervised_prefix(batch, no_target, None, None)
+        return self._progress(self._run_prefix(prefix)[:, -1])
 
     def _embed_supervised_prefix(
         self,
@@ -889,8 +1023,8 @@ class FineARTVLAPolicy(PI05Policy):
         action_mask: Tensor | None,
         *,
         suppress_prefix_grads: bool = False,
-    ) -> tuple[Tensor, Tensor, Tensor, int, int]:
-        """Embed images, language, and optional FAST supervision once."""
+    ) -> _SupervisedPrefix:
+        """Embed images, language, optional FAST supervision and the progress query once."""
         images, img_masks = self._preprocess_images(batch)
         with torch.no_grad() if suppress_prefix_grads else nullcontext():
             prefix_embs, prefix_pad, prefix_att = self.model.embed_prefix(
@@ -926,89 +1060,37 @@ class FineARTVLAPolicy(PI05Policy):
                 dim=1,
             )
 
-        return prefix_embs, prefix_pad, prefix_att, non_fast_prefix_len, fast_len
-
-    def _compute_all_losses_fused(
-        self,
-        batch: dict[str, Tensor],
-        text_labels: Tensor | None,
-        action_tokens: Tensor | None,
-        action_mask: Tensor | None,
-        action_code_mask: Tensor | None,
-        predict_actions_t: Tensor | None = None,
-        reduction: str = "mean",
-    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-        """Compute flow, text and FAST losses from one shared prefix."""
-        # ---- preamble (mirrors PI05Pytorch.forward) ------------------
-        actions = self.prepare_action(batch)
-
-        # Flow-only KI steps have no live gradient path through the prefix.
-        suppress_prefix_grads = (
-            text_labels is None
-            and action_tokens is None
-            and getattr(self.config, "knowledge_insulation", False)
-        )
-
-        prefix_embs, prefix_pad, prefix_att, non_fast_prefix_len, fast_len = self._embed_supervised_prefix(
-            batch,
-            text_labels,
-            action_tokens,
-            action_mask,
-            suppress_prefix_grads=suppress_prefix_grads,
-        )
-
-        # Amortized flow reuses one VLM prefix across fresh denoising targets.
-        num_repeats = int(getattr(self.config, "flow_num_repeats", 1))
-        if num_repeats > 1:
-            prefix_out, flow_loss = self._amortized_prefix_and_flow(
-                actions,
-                prefix_embs,
-                prefix_pad,
-                prefix_att,
-                non_fast_prefix_len,
-                fast_len,
-                predict_actions_t,
-                num_repeats,
-                suppress_prefix_grads=suppress_prefix_grads,
-                reduction=reduction,
+        query_visible = None
+        if text_labels is not None and self.config.progress_loss_weight > 0:
+            batch_size, lang_len = text_labels.shape
+            one = prefix_pad.new_ones((batch_size, 1))
+            # The query reads the images and the prompt up to the first target token.
+            query_visible = prefix_pad.bool().clone()
+            query_visible[:, non_fast_prefix_len - lang_len : non_fast_prefix_len] &= (
+                torch.cumsum(text_labels != -100, dim=1) == 0
             )
-        else:
-            prefix_out, flow_loss = self._combined_prefix_and_flow(
-                actions,
-                prefix_embs,
-                prefix_pad,
-                prefix_att,
-                non_fast_prefix_len,
-                fast_len,
-                predict_actions_t,
-                suppress_prefix_grads=suppress_prefix_grads,
-                reduction=reduction,
-            )
+            query_visible[:, non_fast_prefix_len:] = False
+            query_visible = torch.cat([query_visible, one.bool()], dim=1)
+            query = self.model.progress_query.to(prefix_embs.dtype).expand(batch_size, 1, -1)
+            prefix_embs = torch.cat([prefix_embs, query], dim=1)
+            prefix_pad = torch.cat([prefix_pad, one], dim=1)
+            prefix_att = torch.cat([prefix_att, one.to(prefix_att.dtype)], dim=1)
 
-        text_loss, fast_loss = self._prefix_ce_losses(
-            prefix_out,
-            text_labels,
-            action_tokens,
-            action_code_mask,
-            fast_len,
-            predict_actions_t,
-            reduction,
+        return _SupervisedPrefix(
+            prefix_embs, prefix_pad, prefix_att, non_fast_prefix_len, fast_len, query_visible
         )
-        return flow_loss, text_loss, fast_loss
 
     def _combined_prefix_and_flow(
         self,
         actions: Tensor,
-        prefix_embs: Tensor,
-        prefix_pad: Tensor,
-        prefix_att: Tensor,
-        non_fast_prefix_len: int,
-        fast_len: int,
+        prefix: _SupervisedPrefix,
         predict_actions_t: Tensor | None,
         suppress_prefix_grads: bool = False,
         reduction: str = "mean",
     ) -> tuple[Tensor, Tensor]:
         """Run the single-repeat combined prefix and action path."""
+        prefix_embs, prefix_pad, prefix_att = prefix.embs, prefix.pad, prefix.att
+        non_fast_prefix_len, prefix_len = prefix.non_fast_len, prefix_pad.shape[1]
 
         noise = self.model.sample_noise(actions.shape, actions.device)
         time = self.model.sample_time(actions.shape[0], actions.device)
@@ -1032,18 +1114,14 @@ class FineARTVLAPolicy(PI05Policy):
         att_masks = torch.cat([prefix_att, suffix_att], dim=1)
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
 
-        # Block suffix-to-FAST attention to prevent trivial action leakage.
-        if fast_len > 0:
-            fast_start = non_fast_prefix_len
-            fast_end = non_fast_prefix_len + fast_len  # = prefix_pad.shape[1]
-            att_2d_masks[:, fast_end:, fast_start:fast_end] = False
+        # Block suffix-to-FAST attention to prevent trivial action leakage, and hide the progress query.
+        att_2d_masks[:, prefix_len:, non_fast_prefix_len:prefix_len] = False
 
-        position_ids = torch.cumsum(pad_masks, dim=1) - 1
-        if fast_len > 0:
-            # Position flow parallel to FAST so its RoPE offsets match inference without FAST.
-            non_fast_valid = prefix_pad[:, :non_fast_prefix_len].sum(dim=1, keepdim=True)
-            suffix_pos = non_fast_valid + torch.cumsum(suffix_pad, dim=1) - 1
-            position_ids = torch.cat([position_ids[:, : prefix_pad.shape[1]], suffix_pos], dim=1)
+        # Position flow parallel to FAST so its RoPE offsets match inference without FAST.
+        non_fast_valid = prefix_pad[:, :non_fast_prefix_len].sum(dim=1, keepdim=True)
+        suffix_pos = non_fast_valid + torch.cumsum(suffix_pad, dim=1) - 1
+        position_ids = torch.cat([torch.cumsum(prefix_pad, dim=1) - 1, suffix_pos], dim=1)
+        _isolate_progress_query(att_2d_masks, position_ids, prefix.query_visible)
         att_2d_masks_4d = self.model._prepare_attention_masks_4d(att_2d_masks, dtype=prefix_embs.dtype)
 
         # ---- forward (capture BOTH expert outputs) ------------------
@@ -1089,20 +1167,17 @@ class FineARTVLAPolicy(PI05Policy):
     def _amortized_prefix_and_flow(
         self,
         actions: Tensor,
-        prefix_embs: Tensor,
-        prefix_pad: Tensor,
-        prefix_att: Tensor,
-        non_fast_prefix_len: int,
-        fast_len: int,
+        prefix: _SupervisedPrefix,
         predict_actions_t: Tensor | None,
-        num_repeats: int,
         suppress_prefix_grads: bool = False,
         reduction: str = "mean",
     ) -> tuple[Tensor, Tensor]:
         """Run K independent action draws against one shared VLM prefix."""
 
+        prefix_embs, prefix_pad, prefix_att = prefix.embs, prefix.pad, prefix.att
+        non_fast_prefix_len = prefix.non_fast_len
         model = self.model
-        k = num_repeats
+        k = self.config.flow_num_repeats
         chunk = self.config.chunk_size
         batch_size, prefix_len = prefix_pad.shape
 
@@ -1140,6 +1215,11 @@ class FineARTVLAPolicy(PI05Policy):
             .reshape(batch_size, k * chunk, adarms.shape[-1])
         )  # (B, k*chunk, cond_dim)
 
+        # Restart every independent flow block after the non-FAST prefix to match inference RoPE.
+        prefix_offsets = prefix_pad[:, :non_fast_prefix_len].sum(dim=-1)[:, None]
+        block_positions = prefix_offsets + torch.cumsum(suffix_pad, dim=1) - 1  # (B, chunk)
+        position_ids = torch.cat([torch.cumsum(prefix_pad, dim=1) - 1, block_positions.repeat(1, k)], dim=1)
+
         # Prefix rows cannot see action blocks; each action block sees only itself and the prefix.
         use_flex = (
             self.config.use_flex_attention
@@ -1153,13 +1233,14 @@ class FineARTVLAPolicy(PI05Policy):
                 if not hasattr(self, "_flex_mask_builder"):
                     self._flex_mask_builder = _FlexMaskBuilder()
                 flex_masks = self._flex_mask_builder.build(
-                    prefix_pad, prefix_att, non_fast_prefix_len, k, chunk
+                    prefix_pad, prefix_att, non_fast_prefix_len, k, chunk, prefix.query_visible
                 )
             except Exception as exc:
                 logger.warning("FineART-VLA: FlexAttention initialization failed (%s); using SDPA.", exc)
                 self._flex_attention_disabled = True
         if flex_masks is not None:
             att_2d_4d = None
+            _isolate_progress_query(None, position_ids, prefix.query_visible)
         else:
             device = prefix_pad.device
             prefix_att_2d = make_att_2d_masks(prefix_pad, prefix_att)  # (B, P, P)
@@ -1172,21 +1253,13 @@ class FineARTVLAPolicy(PI05Policy):
             )
 
             action_to_prefix = prefix_pad[:, None, :].expand(batch_size, k * chunk, prefix_len).clone()
-            if fast_len > 0:
-                action_to_prefix[:, :, non_fast_prefix_len:prefix_len] = False
+            action_to_prefix[:, :, non_fast_prefix_len:] = False
             action_to_action = self._flow_block_diag[None].expand(batch_size, k * chunk, k * chunk)
             action_rows = torch.cat([action_to_prefix, action_to_action], dim=2)
 
             att_2d = torch.cat([prefix_rows, action_rows], dim=1)  # (B, P + k*chunk, P + k*chunk)
+            _isolate_progress_query(att_2d, position_ids, prefix.query_visible)
             att_2d_4d = model._prepare_attention_masks_4d(att_2d, dtype=prefix_embs.dtype)
-
-        # Restart every independent flow block after the non-FAST prefix to match inference RoPE.
-        if fast_len > 0:
-            prefix_offsets = prefix_pad[:, :non_fast_prefix_len].sum(dim=-1)[:, None]
-        else:
-            prefix_offsets = torch.sum(prefix_pad, dim=-1)[:, None]
-        block_positions = prefix_offsets + torch.cumsum(suffix_pad, dim=1) - 1  # (B, chunk)
-        position_ids = torch.cat([torch.cumsum(prefix_pad, dim=1) - 1, block_positions.repeat(1, k)], dim=1)
 
         ki_kwargs = self._ki_forward_kwargs(suppress_prefix_grads, flex_masks)
         (prefix_out, suffix_out), _ = model.paligemma_with_expert.forward(
@@ -1257,59 +1330,6 @@ class FineARTVLAPolicy(PI05Policy):
             )
 
         return text_loss, fast_loss
-
-    def _compute_text_and_fast_loss(
-        self,
-        batch: dict[str, Tensor],
-        text_labels: Tensor | None,
-        action_tokens: Tensor | None,
-        action_mask: Tensor | None,
-        action_code_mask: Tensor | None,
-        predict_actions_t: Tensor | None = None,
-        reduction: str = "mean",
-    ) -> tuple[Tensor | None, Tensor | None]:
-        """Single prefix forward → text CE + FAST CE.
-
-        Embed [images, language] (and FAST when requested) once, run
-        one backbone forward, then slice the resulting hidden states
-        at the language and FAST positions to compute both CE losses.
-        Bit-equivalent to running the two losses in separate forwards
-        because the segment-aware ``make_att_2d_masks`` keeps FAST
-        tokens invisible to language tokens, so adding FAST to the
-        prefix doesn't perturb the hidden states at language positions.
-
-        Returns ``(text_loss, fast_loss)``. Either can be ``None`` if
-        the caller doesn't want that head.
-        """
-
-        prefix_embs, prefix_pad, prefix_att, _, fast_len = self._embed_supervised_prefix(
-            batch,
-            text_labels,
-            action_tokens,
-            action_mask,
-        )
-        att_2d = make_att_2d_masks(prefix_pad, prefix_att)
-        position_ids = torch.cumsum(prefix_pad, dim=1) - 1
-        att_2d_4d = self.model._prepare_attention_masks_4d(att_2d, dtype=prefix_embs.dtype)
-
-        (vlm_out, _), _ = self.model.paligemma_with_expert.forward(
-            attention_mask=att_2d_4d,
-            position_ids=position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=False,
-        )
-        if vlm_out is None:
-            raise RuntimeError("FineART-VLA text+fast loss: VLM forward returned no hidden states.")
-        return self._prefix_ce_losses(
-            vlm_out,
-            text_labels,
-            action_tokens,
-            action_code_mask,
-            fast_len,
-            predict_actions_t,
-            reduction,
-        )
 
     def supports_text_generation(self) -> bool:
         return self.config.text_loss_weight > 0
@@ -1483,12 +1503,24 @@ class FineARTVLAPolicy(PI05Policy):
         """Load native FineART-VLA weights, converting PI0.5/OpenPI ones such as ``lerobot/pi05_base``."""
         with safe_open(model_file, framework="pt") as checkpoint:
             # safe_open handles expose .keys() but are not iterable themselves.
-            native = all(key.startswith("model.") for key in checkpoint.keys())  # noqa: SIM118
+            keys = set(checkpoint.keys())
+        native = all(key.startswith("model.") for key in keys)
+        # A checkpoint trained without the progress head keeps the head's fresh initialization.
+        new_head = {key for key in model.state_dict() if key.startswith(_PROGRESS_KEYS)} - keys
+        if new_head:
+            logger.info("FineART-VLA: %s has no progress head; starting a new one.", model_file)
+        if native and new_head:
+            missing, unexpected = load_model_as_safetensor(model, model_file, strict=False, device="cpu")
+            if strict and (set(missing) - new_head or unexpected):
+                raise RuntimeError(f"Missing keys {set(missing) - new_head}, unexpected keys {unexpected}")
+            return model
         if native:
             return super()._load_as_safetensor(model, model_file, map_location, strict)
         logger.info("FineART-VLA: converting PI0.5-format checkpoint %s", model_file)
         state_dict = load_file(model_file, device=resolve_safetensors_device(map_location))
         state_dict = model._convert_openpi_state_dict(state_dict)
+        current = model.state_dict()
+        state_dict.update({key: current[key] for key in new_head})
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
         log_model_loading_keys(missing_keys, unexpected_keys)
         return model

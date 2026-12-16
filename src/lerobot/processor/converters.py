@@ -37,6 +37,7 @@ from lerobot.utils.constants import (
     INFO,
     MESSAGES_RENDERED,
     OBS_PREFIX,
+    PART_PROGRESS,
     QUERY_KIND,
     QUERY_TEXT,
     REWARD,
@@ -181,6 +182,7 @@ _COMPLEMENTARY_KEYS = (
     MESSAGES_RENDERED,
     "message_streams",
     "target_message_indices",
+    PART_PROGRESS,
     # Text-generation request keys: carried into complementary_data so a prompt-formatting
     # processor step can read the kind and rewrite QUERY_TEXT.
     QUERY_KIND,

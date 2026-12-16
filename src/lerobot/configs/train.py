@@ -144,6 +144,9 @@ class TrainPipelineConfig(HubMixin):
     # Run policy in the simulation environment every N steps to measure reward/success (0 = disabled).
     env_eval_freq: int = 20_000
     log_freq: int = 200  # 0 or negative disables periodic logging
+    # Every N steps, log each loss's gradient norm on the VLM and the cosines between them (0 = disabled).
+    # Costs about one extra training step per loss. Only for policies that expose separate losses (fineart_vla).
+    loss_grad_freq: int = 0
     # Compute eval loss on held-out episodes every N steps (0 = disabled). Requires eval_split > 0.
     eval_steps: int = 0
     # Cap on total eval samples, split uniformly across tasks (0 = use all held-out data).
@@ -341,6 +344,8 @@ class TrainPipelineConfig(HubMixin):
                 "Use image_transforms.backend='dataloader' to augment in the DataLoader workers."
             )
 
+        if self.loss_grad_freq > 0 and self.loss_grad_freq % self.accelerator.gradient_accumulation.steps:
+            raise ValueError("loss_grad_freq must be a multiple of the gradient accumulation steps.")
         if self.eval_steps > 0 and self.dataset.eval_split == 0.0:
             raise ValueError("eval_steps > 0 requires dataset.eval_split > 0.0 to hold out eval data.")
         if self.eval_hook is not None and (self.eval_hook_freq <= 0 or not 0 <= self.eval_hook_start <= 1):

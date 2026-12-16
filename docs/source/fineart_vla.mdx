@@ -191,6 +191,7 @@ from PaliGemma's language head rather than from FineART mid-training.
 | `policy.flow_loss_weight`        |  `10.0` | Continuous action flow-loss weight                                  |
 | `policy.enable_fast_action_loss` |  `true` | Adds discrete FAST action-token supervision                         |
 | `policy.fast_action_loss_weight` |   `1.0` | FAST cross-entropy weight                                           |
+| `policy.progress_loss_weight`    |   `0.0` | Auxiliary progress loss (below); `0` builds no progress head        |
 | `policy.knowledge_insulation`    |  `true` | Blocks action-loss gradients through the VLM K/V path               |
 | `policy.flow_num_repeats`        |     `5` | Reuses one VLM prefix for independent denoising targets             |
 | `policy.lm_head_lr_scale`        |   `1.0` | Scales language-head learning rate; `1.0` uses the base rate        |
@@ -205,6 +206,30 @@ embedding rows with FAST codes.
 The loss weights are starting points, not dataset-independent constants. Track
 flow loss and text/FAST losses separately, and inspect generated subtasks rather
 than selecting a checkpoint from total loss alone.
+
+### Progress head
+
+`--policy.progress_loss_weight=1` adds a learned query token whose output predicts
+the dataset column `part.progress` (`float32`, shape `(1,)`, in `[0, 1]`): how far
+the part named in the instruction is towards its seat. The query reads the images
+and the instruction, never the subtask, and no other token reads it, so the other
+losses and the inference prompt are unchanged.
+
+The loss is a mean squared error over the samples with a text target, which is 30%
+of them in the default recipe. The other samples are prompted with the subtask,
+which would give the progress away. `policy.predict_progress(batch)` returns the
+prediction for the subtask-generation prompt.
+
+### Gradient of each loss on the VLM
+
+`--loss_grad_freq=500` logs every 500 steps how hard each weighted loss pulls on
+the VLM (`loss_grad_norm/<loss>`) and whether two losses pull against each other
+(`loss_grad_cos/<loss>_<loss>`, negative when they do). The token embeddings and
+the language head are left out, because only text and FAST train them directly.
+With knowledge insulation the flow loss has no gradient on the VLM and is not
+listed. A measurement costs about one extra training step per loss and does not
+change the training run. A single batch is noisy, so compare averages over many
+measurements before changing a loss weight.
 
 ### Dataset-specific FAST tokenizer
 

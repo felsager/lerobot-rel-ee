@@ -38,6 +38,7 @@ ACTION_TOKENS = ACTION + ".tokens"
 ACTION_TOKEN_MASK = ACTION + ".token_mask"
 ACTION_CODE_TOKEN_MASK = ACTION + ".code_token_mask"
 REWARD = "next.reward"
+PART_PROGRESS = "part.progress"  # (B, 1) how far the instructed part is towards its seat, in [0, 1]
 TRUNCATED = "next.truncated"
 DONE = "next.done"
 SUCCESS = "next.success"

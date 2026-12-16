@@ -96,6 +96,7 @@ from lerobot.utils.import_utils import (
     require_package,
 )
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
+from lerobot.utils.loss_gradients import loss_gradient_metrics, supports_loss_gradients
 from lerobot.utils.random_utils import set_seed
 from lerobot.utils.sample_weighting import SampleWeighter
 from lerobot.utils.utils import (
@@ -933,6 +934,14 @@ def train(cfg: TrainPipelineConfig) -> None:
             # Cast after loading: load_state_dict replaces the shadow tensors.
             ema.to(device, dtype=torch.float32)
 
+    if cfg.loss_grad_freq > 0:
+        if parallel_dims.is_sharded:
+            raise NotImplementedError(
+                "--loss_grad_freq is not supported with sharded training (FSDP2/HSDP/CP)."
+            )
+        if not supports_loss_gradients(accelerator.unwrap_model(policy)):
+            raise ValueError(f"--loss_grad_freq is not supported by {active_cfg.type!r}.")
+
     train_metrics = {
         # Per-rank loss reflects only one shard of the global batch; mean recovers the loss the
         # data-parallel group is actually optimizing. grad_norm and lr are already identical on
@@ -1046,6 +1055,16 @@ def train(cfg: TrainPipelineConfig) -> None:
                         wandb_log_dict["ema/step"] = ema.optimization_step
                     wandb_logger.log_dict(wandb_log_dict, step)
             train_tracker.reset_averages()
+
+        if cfg.loss_grad_freq > 0 and step % cfg.loss_grad_freq == 0 and accelerator.sync_gradients:
+            # Collective: the gradient samples are averaged over the ranks.
+            loss_grads = loss_gradient_metrics(accelerator.unwrap_model(policy), batch, accelerator)
+            if is_main_process():
+                logging.info(
+                    f"step {step}: " + " ".join(f"{name}:{value:.3g}" for name, value in loss_grads.items())
+                )
+                if wandb_logger:
+                    wandb_logger.log_dict(loss_grads, step)
 
         if is_eval_step and eval_dataloader is not None:
             policy.eval()

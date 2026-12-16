@@ -119,6 +119,10 @@ class FineARTVLAConfig(PI05Config):
     fast_tokenizer_max_dim_rmse: float = 0.20
     """Maximum per-dimension validation RMSE."""
 
+    progress_loss_weight: float = 0.0
+    """Weight of the auxiliary progress loss: a learned query token reads the images and the instruction and
+    predicts the dataset's ``part.progress``, on samples with a text target only. ``0`` builds no head."""
+
     # Knowledge insulation detaches VLM K/V from action-loss gradients (paper §III.B).
     knowledge_insulation: bool = True
     """Detach VLM keys and values from action-loss gradients."""
@@ -196,6 +200,11 @@ class FineARTVLAConfig(PI05Config):
                 "train_expert_only=true freezes the VLM that the text and FAST losses train. "
                 "Set train_expert_only=false, or disable both (text_loss_weight=0, "
                 "enable_fast_action_loss=false) to train only the action expert."
+            )
+        if self.progress_loss_weight > 0 and (self.recipe is None or self.text_loss_weight <= 0):
+            raise ValueError(
+                "progress_loss_weight > 0 requires a recipe and text_loss_weight > 0: progress is trained on "
+                "the samples whose prompt does not already give the subtask."
             )
         if self.flow_num_repeats < 1:
             raise ValueError(f"flow_num_repeats must be >= 1, got {self.flow_num_repeats}")
