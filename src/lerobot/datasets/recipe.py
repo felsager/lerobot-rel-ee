@@ -173,13 +173,17 @@ class TrainingRecipe:
                 raise ValueError(f"MessageTurn references unknown binding(s): {sorted(missing)}")
 
         has_target = any(turn.target for turn in self.messages)
-        has_low_level = any(turn.stream == "low_level" for turn in self.messages)
-        if not (has_target or has_low_level):
+        if not (has_target or self.trains_actions):
             raise ValueError(
                 "Message recipes must contain at least one supervised turn — "
                 "either ``target: true`` (text CE) or ``stream: low_level`` "
                 "(flow/action loss)."
             )
+
+    @property
+    def trains_actions(self) -> bool:
+        """Whether this message recipe has a low-level (action) turn."""
+        return any(turn.stream == "low_level" for turn in self.messages or [])
 
     def _validate_blend_recipe(self) -> None:
         """Ensure each blend component is a non-empty, weighted message recipe."""

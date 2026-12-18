@@ -188,7 +188,7 @@ def render_sample(
         if vqa_rendered is not None:
             return vqa_rendered
 
-    selected_recipe = _select_recipe(recipe, sample_idx)
+    selected_recipe = select_component(recipe, sample_idx)
     if selected_recipe is None:
         return None
     bindings = _resolve_bindings(
@@ -255,8 +255,8 @@ def _render_vqa_if_present(
     return renderable[-1][1]
 
 
-def _select_recipe(recipe: TrainingRecipe, sample_idx: int) -> TrainingRecipe | None:
-    """Pick a deterministic non-routed component for an ordinary sample."""
+def select_component(recipe: TrainingRecipe, sample_idx: int) -> TrainingRecipe | None:
+    """Pick a deterministic non-routed component for an ordinary sample: the one render_sample renders."""
     if recipe.blend is None:
         return recipe
 

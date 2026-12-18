@@ -48,6 +48,9 @@ class DatasetConfig:
     revision: str | None = None
     # Sample training task text from meta/paraphrases.json in the selected dataset revision.
     paraphrases: bool = False
+    # Share of the recipe's subtask-prediction samples (no actions) on frames where another part has a next subtask
+    # (meta/parts.json) that ask about that part instead; blend weights are unchanged. 0 disables.
+    other_part_share: float = 0.0
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_video_backend)
     # When True, RGB video frames are returned as uint8 tensors (0-255) instead of float32 (0.0-1.0).

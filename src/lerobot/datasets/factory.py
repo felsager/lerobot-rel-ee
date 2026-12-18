@@ -46,6 +46,8 @@ from lerobot.utils.rotation_representations import RotationRepresentation
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
 from .multi_dataset import MultiLeRobotDataset
+from .other_part_tasks import OtherPartTasks
+from .recipe import TrainingRecipe
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .task_paraphrases import TaskParaphrases
@@ -326,31 +328,49 @@ def make_dataset(
     if use_relative_ee and not cfg.resume and not defer_relative_ee_stats:
         _prepare_relative_ee_stats(dataset, cfg.trainable_config.chunk_size, **_relative_ee_stats_kwargs(cfg))
 
+    augmentations = []
+    if cfg.dataset.other_part_share > 0:
+        option = f"dataset.other_part_share={cfg.dataset.other_part_share}"
+        recipe = getattr(cfg.trainable_config, "recipe", None)
+        if recipe is None:
+            raise ValueError(f"{option} needs a policy with a training recipe")
+        path = _metadata_file(dataset, "parts.json", option)
+        augmentations.append(
+            OtherPartTasks(path, cfg.dataset.other_part_share, TrainingRecipe.from_dict(recipe))
+        )
     if cfg.dataset.paraphrases:
-        path = dataset.meta.root / "meta" / "paraphrases.json"
-        # Existing local dataset trees may predate the bank. Fetch only the missing
-        # JSON, using the requested revision and the Hub's process-safe file cache.
-        if not path.is_file() and dataset.meta.repo_type == "dataset":
-            # A genuinely absent Hub file gets the actionable missing-bank error below.
-            with contextlib.suppress(RemoteEntryNotFoundError):
-                path = Path(
-                    hf_hub_download(
-                        repo_id=dataset.repo_id,
-                        filename="meta/paraphrases.json",
-                        repo_type="dataset",
-                        revision=dataset.meta.revision,
-                        cache_dir=HF_LEROBOT_HUB_CACHE,
-                    )
-                )
-        if not path.is_file():
-            raise FileNotFoundError(
-                f"dataset.paraphrases=true requires meta/paraphrases.json in "
-                f"{dataset.repo_id!r} at revision {dataset.meta.revision!r} (looked in {path}). "
-                "Select a dataset revision containing the bank, or add it to the local dataset metadata."
-            )
-        dataset.text_augmentations = (TaskParaphrases(path),)
+        # After asking about another part, which matches canonical tasks.
+        path = _metadata_file(dataset, "paraphrases.json", "dataset.paraphrases=true")
+        augmentations.append(TaskParaphrases(path))
+    dataset.text_augmentations = tuple(augmentations)
 
     return dataset
+
+
+def _metadata_file(dataset, name: str, option: str) -> Path:
+    """meta/<name> of the dataset's selected revision, which ``option`` requires."""
+    path = dataset.meta.root / "meta" / name
+    # Existing local dataset trees may predate the file. Fetch only the missing
+    # JSON, using the requested revision and the Hub's process-safe file cache.
+    if not path.is_file() and dataset.meta.repo_type == "dataset":
+        # A genuinely absent Hub file gets the actionable missing-file error below.
+        with contextlib.suppress(RemoteEntryNotFoundError):
+            path = Path(
+                hf_hub_download(
+                    repo_id=dataset.repo_id,
+                    filename=f"meta/{name}",
+                    repo_type="dataset",
+                    revision=dataset.meta.revision,
+                    cache_dir=HF_LEROBOT_HUB_CACHE,
+                )
+            )
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{option} requires meta/{name} in "
+            f"{dataset.repo_id!r} at revision {dataset.meta.revision!r} (looked in {path}). "
+            "Select a dataset revision containing it, or add it to the local dataset metadata."
+        )
+    return path
 
 
 def make_train_eval_datasets(
