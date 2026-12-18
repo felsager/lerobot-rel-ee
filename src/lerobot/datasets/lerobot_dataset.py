@@ -39,7 +39,7 @@ from .storage import (
     localize_remote_root,
     make_dataset_reader,
 )
-from .task_paraphrases import TaskParaphrases
+from .text_augmentation import TextAugmentation
 from .utils import (
     create_lerobot_dataset_card,
     get_safe_version,
@@ -51,8 +51,8 @@ logger = logging.getLogger(__name__)
 
 
 class LeRobotDataset(torch.utils.data.Dataset):
-    # Training-only augmentation; recording and direct dataset reads default to canonical tasks.
-    task_paraphrases: TaskParaphrases | None = None
+    # Training-only text augmentations, in order; recording and direct dataset reads default to canonical tasks.
+    text_augmentations: tuple[TextAugmentation, ...] = ()
 
     def __init__(
         self,
@@ -604,15 +604,15 @@ class LeRobotDataset(torch.utils.data.Dataset):
             return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
 
         item = self._ensure_reader().get_item(idx)
-        if self.task_paraphrases is not None:
-            self.task_paraphrases.apply(item)
+        for augmentation in self.text_augmentations:
+            augmentation.apply(item)
         return item
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
         items = self._ensure_reader().get_items(list(indices))
-        if self.task_paraphrases is not None:
-            for item in items:
-                self.task_paraphrases.apply(item)
+        for item in items:
+            for augmentation in self.text_augmentations:
+                augmentation.apply(item)
         return items
 
     def select_columns(self, column_names: str | list[str]):

@@ -164,7 +164,7 @@ def test_map_access_paths_preserve_chunks_and_dataset_files(training_config, mon
             assert reference["task"] == TASK
             for key in item.keys() - {"task"}:
                 torch.testing.assert_close(item[key], reference[key])
-    assert canonical.task_paraphrases is None
+    assert canonical.text_augmentations == ()
     assert augmented.get_raw_item(0).get("task", TASK) == TASK
     assert all(hashlib.sha256(path.read_bytes()).digest() == digest for path, digest in original.items())
 
@@ -175,7 +175,7 @@ def test_eval_split_keeps_canonical_instructions(training_config, monkeypatch):
     monkeypatch.setattr(random, "choice", lambda values: values[-1])
     assert train[0]["task"] == REPLACEMENTS[-1].format(object="red block")
     assert evaluation[0]["task"] == TASK
-    assert evaluation.task_paraphrases is None
+    assert evaluation.text_augmentations == ()
     assert set(train.episodes).isdisjoint(evaluation.episodes)
 
 
@@ -219,7 +219,7 @@ def test_missing_metadata_bank_requires_explicit_opt_in(training_config, streami
     with pytest.raises(FileNotFoundError, match="meta/paraphrases.json"):
         make_dataset(training_config)
     training_config.dataset.paraphrases = False
-    assert make_dataset(training_config).task_paraphrases is None
+    assert make_dataset(training_config).text_augmentations == ()
     download.assert_called_once()
 
 
@@ -237,7 +237,8 @@ def test_uses_resolved_dataset_metadata_root(training_config, tmp_path, monkeypa
     dataset.meta.root = snapshot
     monkeypatch.setattr(factory, "LeRobotDataset", lambda *args, **kwargs: dataset)
     loaded = make_dataset(training_config)
-    assert loaded.task_paraphrases(TASK) == "carry red block."
+    (paraphrases,) = loaded.text_augmentations
+    assert paraphrases(TASK) == "carry red block."
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -253,7 +254,8 @@ def test_missing_local_bank_downloads_only_json_at_selected_revision(
     download = Mock(return_value=str(cached_bank))
     monkeypatch.setattr(factory, "hf_hub_download", download)
     dataset = make_dataset(training_config)
-    assert dataset.task_paraphrases(TASK) == "carry red block."
+    (paraphrases,) = dataset.text_augmentations
+    assert paraphrases(TASK) == "carry red block."
     download.assert_called_once_with(
         repo_id="test/paraphrases",
         filename="meta/paraphrases.json",
@@ -270,7 +272,8 @@ def test_existing_local_bank_does_not_require_network(training_config, monkeypat
     download = Mock(side_effect=AssertionError("Local banks must work offline"))
     monkeypatch.setattr(factory, "hf_hub_download", download)
     dataset = make_dataset(training_config)
-    assert dataset.task_paraphrases(TASK) in [text.format(object="red block") for text in REPLACEMENTS]
+    (paraphrases,) = dataset.text_augmentations
+    assert paraphrases(TASK) in [text.format(object="red block") for text in REPLACEMENTS]
     download.assert_not_called()
 
 

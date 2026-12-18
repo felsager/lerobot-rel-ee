@@ -348,7 +348,7 @@ def make_dataset(
                 f"{dataset.repo_id!r} at revision {dataset.meta.revision!r} (looked in {path}). "
                 "Select a dataset revision containing the bank, or add it to the local dataset metadata."
             )
-        dataset.task_paraphrases = TaskParaphrases(path)
+        dataset.text_augmentations = (TaskParaphrases(path),)
 
     return dataset
 
@@ -449,5 +449,5 @@ def make_train_eval_datasets(
             eval_dataset, cfg.trainable_config.chunk_size, derived_stats, **_relative_ee_stats_kwargs(cfg)
         )
 
-    train_dataset.task_paraphrases = full_dataset.task_paraphrases
+    train_dataset.text_augmentations = full_dataset.text_augmentations
     return train_dataset, eval_dataset
