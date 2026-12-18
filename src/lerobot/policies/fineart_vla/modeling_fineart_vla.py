@@ -988,7 +988,7 @@ class FineARTVLAPolicy(PI05Policy):
     def _progress_loss(
         self, query_hidden: Tensor, text_labels: Tensor | None, batch: dict[str, Tensor], reduction: str
     ) -> Tensor:
-        """Progress MSE over the samples with a text target.
+        """Progress binary cross-entropy (soft targets) over the samples with a text target.
 
         The others are prompted with the subtask, which gives the progress away.
         """
@@ -997,13 +997,17 @@ class FineARTVLAPolicy(PI05Policy):
             raise ValueError(
                 f"progress_loss_weight > 0 needs the dataset column {PART_PROGRESS!r} and text labels."
             )
-        progress = self._progress(query_hidden)
-        per_sample = functional.mse_loss(progress, target.view(-1).to(progress.dtype), reduction="none")
+        logit = self._progress_logit(query_hidden)
+        target = target.view(-1).to(logit.dtype)
+        per_sample = functional.binary_cross_entropy_with_logits(logit, target, reduction="none")
         return _reduce_action_loss(per_sample, (text_labels != -100).any(dim=1), reduction)
 
-    def _progress(self, query_hidden: Tensor) -> Tensor:
+    def _progress_logit(self, query_hidden: Tensor) -> Tensor:
         head = self.model.progress_head
-        return torch.sigmoid(head(query_hidden.to(head.weight.dtype)).float()).squeeze(-1)
+        return head(query_hidden.to(head.weight.dtype)).float().squeeze(-1)
+
+    def _progress(self, query_hidden: Tensor) -> Tensor:
+        return torch.sigmoid(self._progress_logit(query_hidden))
 
     @torch.no_grad()
     def predict_progress(self, batch: dict[str, Tensor]) -> Tensor:

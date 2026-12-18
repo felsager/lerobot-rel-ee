@@ -120,8 +120,9 @@ class FineARTVLAConfig(PI05Config):
     """Maximum per-dimension validation RMSE."""
 
     progress_loss_weight: float = 0.0
-    """Weight of the auxiliary progress loss: a learned query token reads the images and the instruction and
-    predicts the dataset's ``part.progress``, on samples with a text target only. ``0`` builds no head."""
+    """Weight of the auxiliary progress loss (binary cross-entropy): a learned query token reads the images and
+    the instruction and predicts the dataset's ``part.progress``, on samples with a text target only. ``0``
+    builds no head."""
 
     # Knowledge insulation detaches VLM K/V from action-loss gradients (paper §III.B).
     knowledge_insulation: bool = True

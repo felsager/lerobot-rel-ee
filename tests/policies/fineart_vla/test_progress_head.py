@@ -122,12 +122,12 @@ def _batch(predict_actions=(False, True, False)):
 def _predictions(policy, batch, monkeypatch):
     """The progress predicted inside the training forward, and its losses."""
     seen = []
-    original = policy._progress
-    monkeypatch.setattr(policy, "_progress", lambda hidden: seen.append(original(hidden)) or seen[-1])
+    original = policy._progress_logit
+    monkeypatch.setattr(policy, "_progress_logit", lambda hidden: seen.append(original(hidden)) or seen[-1])
     torch.manual_seed(3)
     losses = policy._compute_losses(batch, "mean")
-    monkeypatch.setattr(policy, "_progress", original)
-    return seen[0].detach(), losses
+    monkeypatch.setattr(policy, "_progress_logit", original)
+    return torch.sigmoid(seen[0].detach()), losses
 
 
 def _without_target(batch):
@@ -199,7 +199,8 @@ def test_progress_is_trained_on_samples_with_a_text_target(monkeypatch):
     batch = _batch()
     progress, losses = _predictions(policy, batch, monkeypatch)
     target = batch[PART_PROGRESS][:, 0]
-    torch.testing.assert_close(losses["progress"].detach(), (progress - target)[[0, 2]].square().mean())
+    expected = nn.functional.binary_cross_entropy(progress[[0, 2]], target[[0, 2]])
+    torch.testing.assert_close(losses["progress"].detach(), expected)
 
     total, metrics = policy(batch)
     assert set(metrics) == {"flow_loss", "text_loss", "fast_action_loss", "progress_loss", "loss"}
