@@ -83,6 +83,14 @@ def test_asks_subtask_samples_about_a_labelled_other_part(tmp_path):
     assert sample[PART_PROGRESS].tolist() == [1.0]
 
 
+def test_keeps_the_shape_of_the_instructed_part_progress(tmp_path):
+    sample = {**item(subtask_indices(100)[0]), PART_PROGRESS: torch.tensor(0.0)}  # as the dataset loads it
+
+    relabeller(tmp_path).apply(sample)
+
+    assert sample[PART_PROGRESS].shape == () and sample[PART_PROGRESS].item() == 1.0
+
+
 def test_relabels_only_inside_the_subtask_share_of_the_blend(tmp_path):
     parts = relabeller(tmp_path)
     samples = [item(index) for index in range(2000)]
@@ -207,11 +215,10 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
         OtherPartTasks,
         TaskParaphrases,
     ]
-    asked = [
-        train[i]
-        for i in range(len(train))
-        if not select_component(RECIPE, int(train[i]["index"])).trains_actions
-    ]
+    items = [train[i] for i in range(len(train))]
+    asked = [item for item in items if not select_component(RECIPE, int(item["index"])).trains_actions]
     assert asked and all(item["task"] == "fit the peg" for item in asked)
-    assert all(item[PART_PROGRESS].tolist() == [1.0] for item in asked)
+    assert all(item[PART_PROGRESS].item() == 1.0 for item in asked)
+    # Asked and unasked samples share one batch.
+    assert {item[PART_PROGRESS].shape for item in items} == {torch.Size([])}
     assert evaluation.text_augmentations == ()

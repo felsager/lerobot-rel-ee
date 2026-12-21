@@ -57,4 +57,4 @@ class OtherPartTasks:
         row = {"role": "assistant", "content": subtask, "style": "subtask", "timestamp": 0.0, "camera": None}
         item[LANGUAGE_PERSISTENT] = [{**row, "tool_calls": None}]
         item["task"] = self.tasks[k]
-        item[PART_PROGRESS] = item[PARTS_PROGRESS][k : k + 1]
+        item[PART_PROGRESS] = item[PARTS_PROGRESS][k].reshape_as(item[PART_PROGRESS])  # loaders give it as ()
