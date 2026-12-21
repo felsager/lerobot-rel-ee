@@ -157,6 +157,13 @@ class FineARTVLAConfig(PI05Config):
     backbone_lr_scale: float = 1.0
     action_expert_lr_scale: float = 1.0
 
+    vlm_lora_rank: int = 0
+    """Train the VLM's Gemma layers through LoRA of this rank and freeze their own weights; ``0`` trains them in
+    full. The vision encoder, token embeddings, language head and action expert always train in full."""
+
+    vlm_lora_lr_scale: float = 1.0
+    """LR multiplier of the LoRA weights; ``backbone_lr_scale`` then only scales the vision encoder."""
+
     # Opt-in stabilization: leave saved checkpoints and default training unchanged.
     conditioning_lr_scale: float = 1.0
     """Additional LR multiplier for time MLPs and adaptive scale/shift/gate projections."""
@@ -207,6 +214,10 @@ class FineARTVLAConfig(PI05Config):
                 "progress_loss_weight > 0 requires a recipe and text_loss_weight > 0: progress is trained on "
                 "the samples whose prompt does not already give the subtask."
             )
+        if self.vlm_lora_rank < 0:
+            raise ValueError(f"vlm_lora_rank must be >= 0, got {self.vlm_lora_rank}")
+        if self.vlm_lora_rank > 0 and self.train_expert_only:
+            raise ValueError("vlm_lora_rank > 0 trains the VLM, which train_expert_only=true freezes.")
         if self.flow_num_repeats < 1:
             raise ValueError(f"flow_num_repeats must be >= 1, got {self.flow_num_repeats}")
         if self.fast_tokenizer_validation_samples < 1:

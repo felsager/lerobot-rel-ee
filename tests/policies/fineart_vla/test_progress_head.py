@@ -70,7 +70,7 @@ def _backbone():
     return backbone
 
 
-def _policy(monkeypatch, *, progress=1.0, repeats=2, ki=True):
+def _policy(monkeypatch, *, progress=1.0, repeats=2, ki=True, **options):
     for module in (modeling, modeling_pi05):
         monkeypatch.setattr(module, "get_gemma_config", lambda variant: TINY)
     monkeypatch.setattr(
@@ -89,6 +89,7 @@ def _policy(monkeypatch, *, progress=1.0, repeats=2, ki=True):
             "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(8,)),
         },
         output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(ACTION_DIM,))},
+        **options,
     )
     torch.manual_seed(0)
     policy = modeling.FineARTVLAPolicy(config)

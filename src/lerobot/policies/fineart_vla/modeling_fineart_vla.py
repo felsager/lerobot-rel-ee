@@ -102,6 +102,35 @@ def _last_valid_prefix_hidden(hidden: Tensor, mask: Tensor) -> Tensor:
     return hidden.gather(1, indices[:, None, None].expand(-1, 1, hidden.shape[-1]))
 
 
+class LoRALinear(nn.Linear):
+    """A frozen linear layer plus a trained low-rank update; keeps the ``weight`` key of full checkpoints."""
+
+    def __init__(self, base: nn.Linear, rank: int) -> None:
+        nn.Module.__init__(self)
+        self.in_features, self.out_features = base.in_features, base.out_features
+        self.weight, self.bias = base.weight, base.bias
+        self.requires_grad_(False)
+        # Zero ``lora_b``: training starts from exactly the pretrained layer. Not nn.init, which loading skips.
+        bound = self.in_features**-0.5
+        self.lora_a = nn.Parameter(self.weight.new_empty(rank, self.in_features).uniform_(-bound, bound))
+        self.lora_b = nn.Parameter(self.weight.new_zeros(self.out_features, rank))
+
+    def forward(self, x: Tensor) -> Tensor:
+        update = functional.linear(functional.linear(x, self.lora_a), self.lora_b)
+        return super().forward(x) + update
+
+
+def _add_vlm_lora(language_model: nn.Module, rank: int) -> None:
+    """Freeze the Gemma layers and final norm, and put LoRA on every attention and MLP projection."""
+    language_model.layers.requires_grad_(False)
+    language_model.norm.requires_grad_(False)
+    for layer in language_model.layers:
+        for block in (layer.self_attn, layer.mlp):
+            for name, module in list(block.named_children()):
+                if isinstance(module, nn.Linear):
+                    setattr(block, name, LoRALinear(module, rank))
+
+
 class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
     """FineART-VLA core model: PI0.5 with KI-aware joint layers and text supervision."""
 
@@ -114,6 +143,8 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
 
     def __init__(self, config: FineARTVLAConfig, rtc_processor: RTCProcessor | None = None) -> None:
         super().__init__(config, rtc_processor)
+        if config.vlm_lora_rank > 0:
+            _add_vlm_lora(self.paligemma_with_expert.paligemma.model.language_model, config.vlm_lora_rank)
         if config.progress_loss_weight > 0:
             width = get_gemma_config(config.paligemma_variant).width
             # Unit scale: below the token embeddings (about 6), so that it can still move at the VLM's learning
@@ -279,6 +310,7 @@ _FAST_ACTION_VOCAB_SIZE = 1024
 
 
 _PROGRESS_KEYS = ("model.progress_query", "model.progress_head.")
+_LORA_KEY = ".lora_"
 
 _HF_KERNELS_ENABLED = False
 
@@ -1509,14 +1541,16 @@ class FineARTVLAPolicy(PI05Policy):
             # safe_open handles expose .keys() but are not iterable themselves.
             keys = set(checkpoint.keys())
         native = all(key.startswith("model.") for key in keys)
-        # A checkpoint trained without the progress head keeps the head's fresh initialization.
-        new_head = {key for key in model.state_dict() if key.startswith(_PROGRESS_KEYS)} - keys
-        if new_head:
-            logger.info("FineART-VLA: %s has no progress head; starting a new one.", model_file)
-        if native and new_head:
+        # A checkpoint trained without the progress head or LoRA keeps their fresh initialization.
+        new = {key for key in model.state_dict() if key.startswith(_PROGRESS_KEYS) or _LORA_KEY in key} - keys
+        if new:
+            logger.info(
+                "FineART-VLA: %s has no progress head or LoRA weights; starting new ones.", model_file
+            )
+        if native and new:
             missing, unexpected = load_model_as_safetensor(model, model_file, strict=False, device="cpu")
-            if strict and (set(missing) - new_head or unexpected):
-                raise RuntimeError(f"Missing keys {set(missing) - new_head}, unexpected keys {unexpected}")
+            if strict and (set(missing) - new or unexpected):
+                raise RuntimeError(f"Missing keys {set(missing) - new}, unexpected keys {unexpected}")
             return model
         if native:
             return super()._load_as_safetensor(model, model_file, map_location, strict)
@@ -1524,7 +1558,7 @@ class FineARTVLAPolicy(PI05Policy):
         state_dict = load_file(model_file, device=resolve_safetensors_device(map_location))
         state_dict = model._convert_openpi_state_dict(state_dict)
         current = model.state_dict()
-        state_dict.update({key: current[key] for key in new_head})
+        state_dict.update({key: current[key] for key in new})
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
         log_model_loading_keys(missing_keys, unexpected_keys)
         return model
@@ -1541,9 +1575,10 @@ class FineARTVLAPolicy(PI05Policy):
     def get_optim_params(self):
         """Return policy parameters, optionally split into LR-scaled groups.
 
-        Three orthogonal multipliers scale the base ``optimizer_lr``:
+        Orthogonal multipliers scale the base ``optimizer_lr``:
         ``lm_head_lr_scale`` (PaliGemma ``lm_head`` + tied ``embed_tokens``),
-        ``backbone_lr_scale`` (the rest of the PaliGemma tower), and
+        ``backbone_lr_scale`` (the rest of the PaliGemma tower; its LoRA
+        weights take ``vlm_lora_lr_scale`` instead), and
         ``action_expert_lr_scale`` (the Gemma expert + action/time projection
         heads). The cosine scheduler multiplies every group by the same lambda
         each step so the ratios are preserved across decay. AdamW backend
@@ -1560,7 +1595,12 @@ class FineARTVLAPolicy(PI05Policy):
             "foreach": getattr(self.config, "optimizer_foreach", False),
             "fused": getattr(self.config, "optimizer_fused", True),
         }
-        if head_scale == 1.0 and backbone_scale == 1.0 and expert_scale == 1.0 and not split_conditioning:
+        lora_scale = self.config.vlm_lora_lr_scale
+        if (
+            head_scale == backbone_scale == expert_scale == 1.0
+            and not split_conditioning
+            and (self.config.vlm_lora_rank == 0 or lora_scale == 1.0)
+        ):
             return [{"params": self.parameters(), **backend}]
 
         # Keep the tied LM projection and embeddings in the same optimizer group.
@@ -1571,6 +1611,7 @@ class FineARTVLAPolicy(PI05Policy):
         backbone_substring = "paligemma_with_expert.paligemma."
         head_params: list[torch.nn.Parameter] = []
         backbone_params: list[torch.nn.Parameter] = []
+        lora_params: list[torch.nn.Parameter] = []
         expert_params: list[torch.nn.Parameter] = []
         conditioning_params: list[torch.nn.Parameter] = []
         for name, p in self.named_parameters():
@@ -1578,6 +1619,8 @@ class FineARTVLAPolicy(PI05Policy):
                 continue
             if any(s in name for s in head_substrings):
                 head_params.append(p)
+            elif _LORA_KEY in name:
+                lora_params.append(p)
             elif backbone_substring in name:
                 backbone_params.append(p)
             elif split_conditioning and (
@@ -1601,6 +1644,8 @@ class FineARTVLAPolicy(PI05Policy):
         groups: list[dict[str, object]] = []
         if backbone_params:
             groups.append({"params": backbone_params, "lr": base_lr * backbone_scale, "name": "backbone"})
+        if lora_params:
+            groups.append({"params": lora_params, "lr": base_lr * lora_scale, "name": "vlm_lora"})
         if expert_params:
             groups.append({"params": expert_params, "lr": base_lr * expert_scale, "name": "action_expert"})
         if conditioning_params:
