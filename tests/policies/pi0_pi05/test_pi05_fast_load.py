@@ -11,7 +11,7 @@ import transformers.utils  # noqa: E402
 from transformers import PreTrainedModel  # noqa: E402
 
 from lerobot.policies.pi05 import modeling_pi05  # noqa: E402
-from lerobot.policies.pi05.modeling_pi05 import PI05Policy, _skip_weight_init  # noqa: E402
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy, skip_weight_init  # noqa: E402
 
 _ORIGINAL_KAIMING = nn.init.kaiming_uniform_
 
@@ -86,7 +86,7 @@ def test_skip_weight_init_restores_functions_after_error():
     original_initialize = PreTrainedModel.initialize_weights
     tensor = torch.zeros(3)
 
-    with pytest.raises(RuntimeError), _skip_weight_init():
+    with pytest.raises(RuntimeError), skip_weight_init():
         assert nn.init.normal_(tensor) is tensor
         assert torch.equal(tensor, torch.zeros(3))
         raise RuntimeError

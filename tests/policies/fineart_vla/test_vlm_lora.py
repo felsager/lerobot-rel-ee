@@ -21,7 +21,7 @@ from safetensors.torch import save_file
 pytest.importorskip("transformers")
 
 from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig  # noqa: E402
-from lerobot.policies.pi05.modeling_pi05 import _skip_weight_init  # noqa: E402
+from lerobot.policies.pi05.modeling_pi05 import skip_weight_init  # noqa: E402
 from tests.policies.fineart_vla.test_progress_head import _batch, _policy  # noqa: E402
 
 GEMMA = "paligemma.model.language_model."
@@ -92,7 +92,7 @@ def test_checkpoints(monkeypatch, tmp_path, native):
     weights = {prefix + k.removeprefix("model."): v.clone() for k, v in source.state_dict().items()}
     path = str(tmp_path / "model.safetensors")
     save_file(weights, path)
-    with _skip_weight_init():  # as from_pretrained builds it
+    with skip_weight_init():  # as from_pretrained builds it
         policy = _policy(monkeypatch, vlm_lora_rank=4)
     policy = type(policy)._load_as_safetensor(policy, path, "cpu", strict=True)
     lora = {name: param for name, param in policy.named_parameters() if ".lora_" in name}

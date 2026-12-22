@@ -1056,7 +1056,7 @@ _TORCH_INIT_FUNCTIONS = (
 
 
 @contextmanager
-def _skip_weight_init():
+def skip_weight_init():
     """Construct modules without random weight init; every weight must be loaded afterwards.
 
     Unlike ``transformers``' ``no_init_weights`` this keeps ``tie_weights``. Buffers
@@ -1197,7 +1197,7 @@ class PI05Policy(PreTrainedPolicy):
         # checkpoint overwrites it, so build without it. Weights the checkpoint
         # lacks (e.g. modules new to a base checkpoint) need their random init:
         # rebuild normally in that case.
-        with _skip_weight_init():
+        with skip_weight_init():
             model = cls(config, **kwargs)
         loaded = model._load_openpi_state_dict(original_state_dict)
         if loaded is None or loaded[0]:
