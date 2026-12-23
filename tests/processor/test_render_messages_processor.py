@@ -307,3 +307,28 @@ def test_training_filter_keeps_messages_observations_and_actions_aligned():
     ]
     assert output[TransitionKey.COMPLEMENTARY_DATA]["target_message_indices"] == [[0]]
     assert transition[TransitionKey.ACTION].shape[0] == 2
+
+
+def test_labels_only_frames_drop_instead_of_falling_back_to_actions():
+    """A labels-only frame the recipe cannot render is dropped, not trained on its actions through the task fallback."""
+    recipe = TrainingRecipe(
+        messages=[
+            MessageTurn(
+                role="assistant", content="${subtask}", stream="high_level", target=True, if_present="subtask"
+            ),
+        ]
+    )
+    language = {
+        "task": "pick the cube",
+        "timestamp": torch.tensor(0.0),
+        "index": torch.tensor(7),
+        "language_persistent": [],
+        "language_events": [{"style": "unmatched", "timestamp": 0.0}],
+    }
+    step = RenderTrainingMessagesStep(recipe)
+    trained = step(create_transition(complementary_data=language))
+    assert trained[TransitionKey.COMPLEMENTARY_DATA]["message_streams"] == ["low_level"]
+    labels_only = {**language, "labels_only": torch.tensor([True])}
+    assert step(create_transition(complementary_data=labels_only)) is None
+    chunk_ends_labels_only = {**language, "labels_only": torch.tensor([[False], [False], [True]])}
+    assert step(create_transition(complementary_data=chunk_ends_labels_only)) is None

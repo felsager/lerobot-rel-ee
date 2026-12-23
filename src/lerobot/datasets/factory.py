@@ -36,6 +36,7 @@ from lerobot.utils.constants import (
     ACTION,
     HF_LEROBOT_HUB_CACHE,
     IMAGENET_STATS,
+    LABELS_ONLY,
     OBS_IMAGE,
     OBS_PREFIX,
     OBS_STATE,
@@ -95,7 +96,8 @@ def resolve_delta_timestamps(
         policy_key = (rename_map or {}).get(key, key)
         if policy_key == REWARD and cfg.reward_delta_indices is not None:
             delta_timestamps[key] = [i / ds_meta.fps for i in cfg.reward_delta_indices]
-        if policy_key == ACTION and cfg.action_delta_indices is not None:
+        if policy_key in (ACTION, LABELS_ONLY) and cfg.action_delta_indices is not None:
+            # Labels-only flags over the action chunk: a chunk reaching such a frame trains no actions.
             delta_timestamps[key] = [i / ds_meta.fps for i in cfg.action_delta_indices]
         # `OBS_IMAGE` matches both the `observation.image` and `observation.images.<cam>`
         # conventions; matching `OBS_IMAGES` alone would silently give singular-key

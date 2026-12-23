@@ -8,6 +8,7 @@ from lerobot.datasets.language_render import (  # noqa: E402
     EMITTED_AT_TOLERANCE_S,
     active_at,
     emitted_at,
+    is_labels_only,
     nth_next,
     nth_prev,
     render_sample,
@@ -526,3 +527,52 @@ def test_low_level_branch_renders_active_subtask():
     assert rendered["messages_rendered"][-1] == {"role": "assistant", "content": "subtask 0"}
     assert rendered["message_streams"][-1] == "low_level"
     assert rendered["target_message_indices"] == [1]
+
+
+def _actions_and_subtasks():
+    """A blend that trains actions in 99 % of the samples and predicts the subtask in the rest."""
+    return TrainingRecipe(
+        blend={
+            "act": TrainingRecipe(
+                weight=99.0,
+                messages=[
+                    MessageTurn(role="user", content="${task}\n${subtask}", stream="high_level"),
+                    MessageTurn(role="assistant", content="act", stream="low_level"),
+                ],
+            ),
+            "subtask": TrainingRecipe(
+                weight=1.0,
+                messages=[
+                    MessageTurn(role="user", content="${task}", stream="high_level"),
+                    MessageTurn(role="assistant", content="${subtask}", stream="high_level", target=True),
+                ],
+            ),
+        }
+    )
+
+
+def test_labels_only_samples_never_train_actions():
+    recipe = _actions_and_subtasks()
+    streams = [
+        render_sample(
+            recipe=recipe, persistent=PERSISTENT, events=[], t=0.0, sample_idx=k, task="x", labels_only=only
+        )["message_streams"]
+        for only in (False, True)
+        for k in range(50)
+    ]
+    assert any("low_level" in s for s in streams[:50])
+    assert all(s == ["high_level", "high_level"] for s in streams[50:])
+
+
+def test_labels_only_samples_need_a_component_without_actions():
+    recipe = TrainingRecipe(blend={"act": _actions_and_subtasks().blend["act"]})
+    with pytest.raises(ValueError, match="without actions"):
+        render_sample(recipe=recipe, persistent=PERSISTENT, events=[], t=0.0, sample_idx=0, labels_only=True)
+
+
+def test_a_chunk_reaching_a_labels_only_frame_is_labels_only():
+    chunk = [[False]] * 49 + [[True]]
+    assert is_labels_only(chunk)
+    assert is_labels_only([True])
+    assert not is_labels_only([[False]] * 50)
+    assert not is_labels_only(None)

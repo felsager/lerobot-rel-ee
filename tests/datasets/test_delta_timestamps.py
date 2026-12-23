@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
@@ -138,3 +140,13 @@ def test_delta_indices(valid_delta_timestamps_factory, delta_indices_factory):
     expected_delta_indices = delta_indices_factory(min_max_range=min_max_range)
     actual_delta_indices = get_delta_indices(delta_timestamps, fps)
     assert expected_delta_indices == actual_delta_indices
+
+
+def test_labels_only_flags_cover_the_action_chunk():
+    from lerobot.datasets.factory import resolve_delta_timestamps
+
+    cfg = SimpleNamespace(
+        observation_delta_indices=None, action_delta_indices=[0, 1, 2], reward_delta_indices=None
+    )
+    meta = SimpleNamespace(features={"action": {}, "labels_only": {}, "observation.state": {}}, fps=10)
+    assert resolve_delta_timestamps(cfg, meta) == {"action": [0.0, 0.1, 0.2], "labels_only": [0.0, 0.1, 0.2]}

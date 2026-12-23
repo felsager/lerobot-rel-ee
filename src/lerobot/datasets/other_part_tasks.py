@@ -12,9 +12,9 @@ import json
 import random
 from pathlib import Path
 
-from lerobot.utils.constants import LANGUAGE_PERSISTENT, PART_PROGRESS
+from lerobot.utils.constants import LABELS_ONLY, LANGUAGE_PERSISTENT, PART_PROGRESS
 
-from .language_render import select_component
+from .language_render import is_labels_only, select_component
 from .recipe import TrainingRecipe
 
 PARTS_PROGRESS = "parts.progress"  # (P,) each part's progress, in meta/parts.json order
@@ -48,7 +48,7 @@ class OtherPartTasks:
             return
         task, stages = self.tasks.index(item["task"]), item[PARTS_STAGE]
         others = [k for k in range(len(self.tasks)) if k != task and stages[k] >= 0]
-        component = select_component(self.recipe, int(item["index"]))
+        component = select_component(self.recipe, int(item["index"]), is_labels_only(item.get(LABELS_ONLY)))
         if not others or component is None or component.trains_actions or random.random() >= self.share:
             return
         k = random.choice(others)

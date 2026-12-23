@@ -21,6 +21,8 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
+
 from lerobot.utils.constants import LANGUAGE_PERSISTENT, MESSAGES_RENDERED
 from lerobot.utils.utils import unwrap_scalar
 
@@ -161,6 +163,7 @@ def render_sample(
     sample_idx: int,
     task: str | None = None,
     dataset_ctx: Any | None = None,
+    labels_only: bool = False,
 ) -> RenderedMessages | None:
     """Render recipe-defined messages and supervision for one dataset sample.
 
@@ -188,7 +191,7 @@ def render_sample(
         if vqa_rendered is not None:
             return vqa_rendered
 
-    selected_recipe = select_component(recipe, sample_idx)
+    selected_recipe = select_component(recipe, sample_idx, labels_only)
     if selected_recipe is None:
         return None
     bindings = _resolve_bindings(
@@ -255,12 +258,24 @@ def _render_vqa_if_present(
     return renderable[-1][1]
 
 
-def select_component(recipe: TrainingRecipe, sample_idx: int) -> TrainingRecipe | None:
-    """Pick a deterministic non-routed component for an ordinary sample: the one render_sample renders."""
+def is_labels_only(value: Any) -> bool:
+    """Whether a sample trains no actions: its labels-only flag, one or one per frame of its action chunk, marks any
+    frame, so no chunk reaches into actions that are no demonstration."""
+    return value is not None and bool(np.asarray(value).any())
+
+
+def select_component(
+    recipe: TrainingRecipe, sample_idx: int, labels_only: bool = False
+) -> TrainingRecipe | None:
+    """Pick a deterministic non-routed component for an ordinary sample: the one render_sample renders. A labels-only
+    sample, whose actions are no demonstration, picks by weight among the components without actions."""
+    components = [recipe] if recipe.blend is None else list(recipe.blend.values())
+    components = [c for c in components if c.route is None and not (labels_only and c.trains_actions)]
+    if labels_only and not components:
+        raise ValueError("Labels-only samples need a recipe component without actions")
     if recipe.blend is None:
         return recipe
 
-    components = [component for component in recipe.blend.values() if component.route is None]
     total_weight = sum(component.weight or 0.0 for component in components)
     if total_weight <= 0:
         return None

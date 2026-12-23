@@ -24,6 +24,7 @@ import numpy as np
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, TransitionKey
 from lerobot.utils.constants import (
+    LABELS_ONLY,
     LANGUAGE_EVENTS,
     LANGUAGE_PERSISTENT,
     MESSAGES_RENDERED,
@@ -109,6 +110,7 @@ class RenderTrainingMessagesStep(ProcessorStep):
             raise KeyError("RenderTrainingMessagesStep requires sample timestamp in complementary data.")
 
         sample_idx = complementary_data.get("index", 0)
+        labels_only = _is_labels_only(complementary_data.get(LABELS_ONLY))
         rendered = _render_sample(
             recipe=self.recipe,
             persistent=persistent,
@@ -117,10 +119,13 @@ class RenderTrainingMessagesStep(ProcessorStep):
             sample_idx=int(unwrap_scalar(sample_idx)),
             task=complementary_data.get("task"),
             dataset_ctx=self.dataset_ctx,
+            labels_only=labels_only,
         )
         if rendered is None:
             # Language is present but this sparse frame has no applicable recipe
             # branch. Keep it only when task-level action supervision is possible.
+            if labels_only:
+                return None
             rendered = _fallback_low_level_render(complementary_data.get("task"))
             if rendered is None:
                 return None
@@ -162,6 +167,8 @@ class RenderTrainingMessagesStep(ProcessorStep):
         keep_indices: list[int] = []
 
         for i in range(batch_size):
+            flags = complementary_data.get(LABELS_ONLY)
+            labels_only = _is_labels_only(None if flags is None else flags[i])
             rendered = _render_sample(
                 recipe=self.recipe,
                 persistent=persistent_batch[i] if i < len(persistent_batch) else [],
@@ -170,7 +177,10 @@ class RenderTrainingMessagesStep(ProcessorStep):
                 sample_idx=int(_batch_value(complementary_data.get("index", 0), i)),
                 task=_batch_value(complementary_data.get("task"), i),
                 dataset_ctx=self.dataset_ctx,
+                labels_only=labels_only,
             )
+            if rendered is None and labels_only:
+                continue
             if rendered is None:
                 rendered = _fallback_low_level_render(_batch_value(complementary_data.get("task"), i))
                 if rendered is None:
@@ -275,6 +285,12 @@ def _render_sample(**kwargs) -> dict[str, Any] | None:
     from lerobot.datasets.language_render import render_sample
 
     return render_sample(**kwargs)
+
+
+def _is_labels_only(value: Any) -> bool:
+    from lerobot.datasets.language_render import is_labels_only
+
+    return is_labels_only(value)
 
 
 def _batch_value(value: Any, index: int) -> Any:
