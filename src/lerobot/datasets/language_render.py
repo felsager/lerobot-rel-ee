@@ -261,7 +261,10 @@ def _render_vqa_if_present(
 def is_labels_only(value: Any) -> bool:
     """Whether a sample trains no actions: its labels-only flag, one or one per frame of its action chunk, marks any
     frame, so no chunk reaches into actions that are no demonstration."""
-    return value is not None and bool(np.asarray(value).any())
+    if value is None:
+        return False
+    # a tensor is read on its device; numpy would refuse a GPU tensor
+    return bool(value.any() if hasattr(value, "any") else np.asarray(value).any())
 
 
 def select_component(

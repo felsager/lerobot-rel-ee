@@ -576,3 +576,13 @@ def test_a_chunk_reaching_a_labels_only_frame_is_labels_only():
     assert is_labels_only([True])
     assert not is_labels_only([[False]] * 50)
     assert not is_labels_only(None)
+
+
+def test_a_labels_only_tensor_is_read_on_its_device():
+    torch = pytest.importorskip("torch")
+    devices = ["cpu"] + ["cuda"] * torch.cuda.is_available()
+    for device in devices:
+        assert is_labels_only(torch.tensor([[False], [True]], device=device))
+        assert not is_labels_only(torch.zeros(50, 1, dtype=torch.bool, device=device))
+    # numpy refuses this tensor, as it refuses a GPU one
+    assert is_labels_only(torch.ones(2, requires_grad=True))
