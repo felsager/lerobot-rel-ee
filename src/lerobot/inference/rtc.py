@@ -587,7 +587,7 @@ class RTCInferenceEngine(InferenceEngine):
 
     def dispatch_allowed(self) -> bool:
         """Revoke dispatch on every motor tick, including interpolation-only ticks."""
-        if self.has_pending_query and self._policy_active.is_set():
+        if self._pending_query_holds() and self._policy_active.is_set():
             self._request_language_hold()
         with self._obs_lock:
             if self._hold.expired(self._runtime.clock()):
@@ -606,6 +606,20 @@ class RTCInferenceEngine(InferenceEngine):
 
     def _request_language_hold(self) -> None:
         self._request_hold("Language request", self._language_timeout_s)
+
+    def _queued_query(self) -> PolicyQuery | None:
+        with self._query_lock:
+            return self._pending_query
+
+    def _pending_query_holds(self) -> bool:
+        """Whether the queued text query holds the robot: a question about the scene does.
+
+        A subtask turn does not. The worker writes it between chunks from the latest observation
+        while the queued actions play on, and a new subtask conditions the next chunk, which RTC's
+        prefix guidance blends from the old one's queued actions instead of stopping.
+        """
+        query = self._queued_query()
+        return query is not None and query.kind is not QueryKind.NEXT_SUBTASK
 
     def _request_hold(self, reason: str, timeout_s: float) -> None:
         with self._obs_lock:
@@ -637,7 +651,7 @@ class RTCInferenceEngine(InferenceEngine):
         if not self.supports_text_queries or self.failed:
             return False
         queued = super()._queue_query(query)
-        if queued and self._policy_active.is_set():
+        if queued and query.kind is not QueryKind.NEXT_SUBTASK and self._policy_active.is_set():
             self._request_language_hold()
         return queued
 
@@ -648,9 +662,9 @@ class RTCInferenceEngine(InferenceEngine):
         super().start_autosteer(goal, interval_s)
 
     def pump_query(self, obs_processed: dict | None = None) -> bool:
-        """Request a hold as soon as the control-thread autosteer sequencer queues text."""
+        """Request a hold as soon as a question about the scene is queued; subtask turns need none."""
         served = super().pump_query(obs_processed)
-        if self.has_pending_query and self._policy_active.is_set() and not self.failed:
+        if self._pending_query_holds() and self._policy_active.is_set() and not self.failed:
             self._request_language_hold()
         return served
 
@@ -681,6 +695,24 @@ class RTCInferenceEngine(InferenceEngine):
         if isinstance(result, str) and len(result) > DEFAULT_MAX_TEXT_OUTPUT_CHARS:
             raise ValueError("Language result exceeds the configured output bound")
         return result
+
+    def _serve_subtask_turn(self) -> bool:
+        """Write a pending subtask from the latest observation, before the next chunk; RTC thread.
+
+        The queued actions play on meanwhile (a turn takes about 0.25 s; a queue_threshold covering
+        that keeps the robot moving), and at a trial's start the queue is empty, so the first
+        subtask still comes before any action. Returns whether a turn was served.
+        """
+        query = self._queued_query()
+        if query is None or query.kind is not QueryKind.NEXT_SUBTASK:
+            return False
+        with self._obs_lock:
+            obs = self._obs_holder.get("obs")
+            self._active_query_generation = self._runtime.generation
+        if obs is None:
+            return False
+        self._service_query(obs)
+        return True
 
     def _query_context_valid(self, query: PolicyQuery) -> bool:
         return (
@@ -740,8 +772,10 @@ class RTCInferenceEngine(InferenceEngine):
                 if not self._policy_active.is_set():
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
-                if self.has_pending_query:
+                if self._pending_query_holds():
                     self._request_language_hold()
+                elif not self._hold.requested and self._serve_subtask_turn():
+                    continue
                 if self._hold.requested:
                     if not self._hold.acknowledged:
                         time.sleep(_RTC_IDLE_SLEEP_S)

@@ -127,11 +127,11 @@ def test_task_change_during_compile_warmup_needs_no_hold_acknowledgment():
 
 
 @pytest.mark.parametrize(
-    "acknowledge_first,autosteer,action_timeout,language_timeout",
-    [(False, False, 2, 8), (True, True, 8, 2)],
+    "acknowledge_first,action_timeout,language_timeout",
+    [(False, 2, 8), (True, 8, 2)],
 )
 def test_instruction_hold_language_upgrade_preserves_ack_and_bounded_budget(
-    acknowledge_first, autosteer, action_timeout, language_timeout
+    acknowledge_first, action_timeout, language_timeout
 ):
     engine = make_engine(action_timeout_s=action_timeout, language_timeout_s=language_timeout)
     now = [100.0]
@@ -143,11 +143,7 @@ def test_instruction_hold_language_upgrade_preserves_ack_and_bounded_budget(
     if acknowledge_first:
         engine.acknowledge_hold()
     now[0] += 0.5
-    if autosteer:
-        engine.start_autosteer("pick", 1)
-        engine.pump_query({})
-    else:
-        assert engine.ask("what?")
+    assert engine.ask("what?")
     assert engine._hold.reason == "Language request"
     assert engine._hold.acknowledged == acknowledge_first
     assert engine._runtime.generation == generation
@@ -163,6 +159,78 @@ def test_instruction_hold_language_upgrade_preserves_ack_and_bounded_budget(
     assert not engine.dispatch_allowed()
     assert engine.failed
     assert "Language request deadline exceeded" in engine.failure_traceback
+
+
+def test_a_subtask_turn_leaves_an_instruction_hold_as_it_is():
+    engine = make_engine(action_timeout_s=2, language_timeout_s=8)
+    now = [100.0]
+    engine._runtime.clock = lambda: now[0]
+    engine.resume()
+    assert engine._runtime.begin(ObservationSnapshot({}, now[0], "pick", 0)) is not None
+    assert engine.set_task("new task")
+    deadline = engine._hold.deadline
+    engine.start_autosteer("pick", 1)
+    engine.pump_query({})
+    assert engine._hold.reason == "Instruction change" and engine._hold.deadline == deadline
+
+
+def test_subtask_turns_play_the_queue_on_and_blend_into_a_new_subtask():
+    engine = make_engine()
+    policy = engine._policy
+    generating, finish = Event(), Event()
+
+    def text(batch):
+        policy.text_observations.append(batch["observation.state"].clone())
+        generating.set()
+        assert finish.wait(3)
+        return "grasp"
+
+    policy.generate_text = text
+    engine.start()
+    try:
+        engine.resume()
+        observe(engine, 1)
+        assert wait_for(lambda: len(policy.calls) == 1)
+        policy.release.release()
+        assert wait_for(lambda: engine.action_queue.qsize() > 0)
+        assert wait_for(lambda: len(policy.calls) == 2)  # The next chunk, under way before the turn.
+        engine.start_autosteer("pick", 0.0)
+        engine.pump_query({"observation": "unused"})
+        assert not engine._hold.requested and engine.dispatch_allowed(), "a subtask turn holds nothing"
+        observe(engine, 2)
+        policy.release.release()  # The worker writes the subtask once that chunk is in.
+        assert generating.wait(3)
+        for _ in range(3):  # Meanwhile the queued actions play on.
+            assert engine.dispatch_allowed() and engine.get_action(None) is not None
+        assert not engine._hold.requested
+        torch.testing.assert_close(policy.text_observations[-1], torch.full((1, 2), 2.0))
+        finish.set()
+        assert wait_for(lambda: engine.task == "grasp")
+        assert wait_for(lambda: len(policy.calls) == 3)
+        assert policy.calls[2][0] is not None, "the new subtask's chunk is guided by the old queue"
+        assert not engine.action_queue.empty() and not engine._hold.requested
+    finally:
+        finish.set()
+        stop(engine)
+
+
+def test_a_trials_first_subtask_comes_before_any_action():
+    engine = make_engine()
+    policy = engine._policy
+    policy.generate_text = lambda batch: "approach"
+    engine.start()
+    try:
+        observe(engine, 1)
+        engine.start_autosteer("pick", 0.0)
+        engine.pump_query({"observation": "unused"})  # Queued while paused, as testing does.
+        engine.resume()
+        assert wait_for(lambda: len(policy.calls) == 1)
+        assert engine.task == "approach"
+        policy.release.release()
+        assert wait_for(lambda: engine.action_queue.qsize() > 0)
+        assert engine.get_action(None) is not None and engine.dispatched_task == "approach"
+    finally:
+        stop(engine)
 
 
 def test_upgraded_language_hold_requires_fresh_query_and_action_observations():
