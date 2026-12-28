@@ -269,7 +269,7 @@ def test_rollout_applies_compile_options_before_policy_load(
         use_torch_compile=True,
         torch_compile_mode="default",
     )
-    stop_loading = RuntimeError("stop before policy construction and hardware")
+    stop_loading = RuntimeError("stop at policy construction")
 
     def load_policy(config: ACTConfig | PI05Config) -> None:
         if policy_type == "pi05":
@@ -286,13 +286,11 @@ def test_rollout_applies_compile_options_before_policy_load(
         rollout_context.build_rollout_context(cfg, threading.Event())
 
     assert raised.value is stop_loading
-    hardware.assert_not_called()
+    hardware.assert_called_once()  # Hardware connects before the slow policy load.
 
 
 @pytest.mark.parametrize("policy_type", ["pi0", "pi05", "fineart_vla", "act"])
-def test_native_compilation_is_not_wrapped_again_before_hardware(
-    monkeypatch: pytest.MonkeyPatch, policy_type: str
-) -> None:
+def test_native_compilation_is_not_wrapped_again(monkeypatch: pytest.MonkeyPatch, policy_type: str) -> None:
     import lerobot.rollout.context as rollout_context
     from lerobot.policies.act.configuration_act import ACTConfig
     from lerobot.policies.fineart_vla.configuration_fineart_vla import FineARTVLAConfig
@@ -314,15 +312,14 @@ def test_native_compilation_is_not_wrapped_again_before_hardware(
     policy.config = config
     assert callable(policy.type)
     wrapper = MagicMock(return_value=True)
-    stop_before_hardware = RuntimeError("stop before connecting hardware")
+    stop_after_policy = RuntimeError("stop at the processors, after the policy")
     monkeypatch.setattr(rollout_context, "_load_pretrained_policy", lambda _: policy)
     monkeypatch.setattr(rollout_context, "_wrap_predict_action_chunk_with_torch_compile", wrapper)
-    monkeypatch.setattr(
-        rollout_context, "_connect_rollout_hardware", MagicMock(side_effect=stop_before_hardware)
-    )
+    monkeypatch.setattr(rollout_context, "_connect_rollout_hardware", MagicMock())
+    monkeypatch.setattr(rollout_context, "make_pre_post_processors", MagicMock(side_effect=stop_after_policy))
     with torch._dynamo.config.patch(), pytest.raises(RuntimeError) as raised:
         rollout_context.build_rollout_context(cfg, threading.Event())
-    assert raised.value is stop_before_hardware
+    assert raised.value is stop_after_policy
     if policy_type in ("pi0", "pi05", "fineart_vla"):
         wrapper.assert_not_called()
         assert config.compile_model is True
@@ -412,7 +409,7 @@ def test_build_rollout_context_uses_resolved_device(
             robot.disconnect()
 
 
-@pytest.mark.parametrize("failure_stage", ["observation", "processors", "engine"])
+@pytest.mark.parametrize("failure_stage", ["observation", "policy", "processors", "engine"])
 def test_local_setup_failure_disconnects_hardware(monkeypatch, failure_stage):
     import lerobot.rollout.context as rollout_context
     from lerobot.policies import ACTConfig
@@ -431,6 +428,13 @@ def test_local_setup_failure_disconnects_hardware(monkeypatch, failure_stage):
     monkeypatch.setattr(rollout_context, "make_robot_from_config", lambda _: robot)
     if failure_stage == "observation":
         monkeypatch.setattr(robot, "get_observation", MagicMock(side_effect=failure))
+    elif failure_stage == "policy":
+
+        def fail_load(_config):
+            assert robot.is_connected, "the policy loads with the hardware already connected"
+            raise failure
+
+        monkeypatch.setattr(rollout_context, "_load_pretrained_policy", fail_load)
     elif failure_stage == "processors":
         monkeypatch.setattr(rollout_context, "make_pre_post_processors", MagicMock(side_effect=failure))
     else:
@@ -449,6 +453,63 @@ def test_local_setup_failure_disconnects_hardware(monkeypatch, failure_stage):
         rollout_context.build_rollout_context(cfg, threading.Event())
     assert raised.value is failure
     assert not robot.is_connected
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "root_exists", "resume", "error"),
+    [
+        ("user/rollout_trial", True, False, FileExistsError),
+        ("user/trial", False, False, ValueError),
+        ("user/rollout_trial", True, True, None),
+        ("user/rollout_trial", False, False, None),
+    ],
+)
+def test_the_dataset_destination_is_checked_before_hardware_and_policy(
+    monkeypatch, tmp_path, repo_id, root_exists, resume, error
+):
+    import lerobot.rollout.context as rollout_context
+    from lerobot.configs.dataset import DatasetRecordConfig
+    from lerobot.policies import ACTConfig
+    from lerobot.rollout import RolloutConfig
+    from lerobot.rollout.configs import SentryStrategyConfig
+    from tests.mocks.mock_robot import MockRobotConfig
+
+    root = tmp_path / "dataset"
+    if root_exists:
+        root.mkdir()
+    cfg = RolloutConfig(
+        robot=MockRobotConfig(),
+        policy=ACTConfig(device="cpu", pretrained_path=Path("unused-checkpoint")),
+        device="cpu",
+        dataset=DatasetRecordConfig(repo_id=repo_id, single_task="test", root=root, no_stamp=True),
+        resume=resume,
+        strategy=SentryStrategyConfig(),  # One that records.
+    )
+    reached_hardware = RuntimeError("reached the hardware")
+    hardware = MagicMock(side_effect=reached_hardware)
+    policy = MagicMock()
+    monkeypatch.setattr(rollout_context, "_connect_rollout_hardware", hardware)
+    monkeypatch.setattr(rollout_context, "_load_pretrained_policy", policy)
+    with pytest.raises(error or RuntimeError) as raised:
+        rollout_context.build_rollout_context(cfg, threading.Event())
+    if error is None:
+        assert raised.value is reached_hardware
+    else:
+        hardware.assert_not_called()
+    policy.assert_not_called()
+
+
+def test_a_time_stamped_dataset_without_a_root_needs_no_check(monkeypatch, tmp_path):
+    import lerobot.rollout.context as rollout_context
+    from lerobot.configs.dataset import DatasetRecordConfig
+
+    monkeypatch.setattr(rollout_context, "HF_LEROBOT_HOME", tmp_path)
+    (tmp_path / "user" / "rollout_trial").mkdir(parents=True)  # Creation adds the time to the name.
+    stamped = SimpleNamespace(dataset=DatasetRecordConfig(repo_id="user/rollout_trial"), resume=False)
+    rollout_context._check_rollout_dataset_destination(stamped)
+    stamped.dataset.no_stamp = True
+    with pytest.raises(FileExistsError, match="--resume=true"):
+        rollout_context._check_rollout_dataset_destination(stamped)
 
 
 def test_load_pretrained_policy_passes_revision(monkeypatch):

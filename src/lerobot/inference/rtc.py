@@ -81,7 +81,7 @@ class _TrainedRTCDelayExceededError(RuntimeError):
 
 
 def validate_local_chunk_policy(policy: PreTrainedPolicy) -> ChunkPolicySpec:
-    """Check local asynchronous compatibility before connecting hardware or starting a worker."""
+    """Check local asynchronous compatibility before starting a worker."""
     try:
         spec = policy.chunk_inference_spec()
         if not spec.current_observation_only:

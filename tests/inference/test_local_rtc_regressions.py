@@ -37,7 +37,9 @@ from tests.utils import wait_for
 
 
 @pytest.mark.parametrize("temporal_contract", [False, True])
-def test_unsupported_local_policy_explains_sync_fallback_before_hardware(monkeypatch, temporal_contract):
+def test_unsupported_local_policy_explains_sync_fallback_and_releases_hardware(
+    monkeypatch, temporal_contract
+):
     policy = ControlledPolicy()
     if temporal_contract:
         spec = replace(policy.chunk_inference_spec(), current_observation_only=False)
@@ -53,11 +55,10 @@ def test_unsupported_local_policy_explains_sync_fallback_before_hardware(monkeyp
         device="cpu",
     )
     monkeypatch.setattr(context, "_load_pretrained_policy", lambda _: policy)
-
-    def unexpected_hardware(*args, **kwargs):
-        pytest.fail("Policy compatibility must be checked before constructing hardware")
-
-    monkeypatch.setattr(context, "make_robot_from_config", unexpected_hardware)
+    # The check needs the loaded policy, which loads with the hardware connected; rejecting it
+    # releases the hardware.
+    robot = MockRobot(cfg.robot)
+    monkeypatch.setattr(context, "make_robot_from_config", lambda _: robot)
     for construct in (
         lambda: context.build_rollout_context(cfg, Event()),
         lambda: make_engine(policy=policy),
@@ -67,6 +68,7 @@ def test_unsupported_local_policy_explains_sync_fallback_before_hardware(monkeyp
         assert reason in str(raised.value)
         assert isinstance(raised.value.__cause__, ValueError)
         assert reason in str(raised.value.__cause__)
+        assert not robot.is_connected
 
 
 def test_local_rtc_without_hold_runs_actions_but_rejects_language(caplog):

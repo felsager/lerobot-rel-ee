@@ -26,6 +26,7 @@ from collections import deque
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -66,7 +67,7 @@ from lerobot.processor import (
 from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, make_robot_from_config
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
-from lerobot.utils.constants import OBS_STATE
+from lerobot.utils.constants import HF_LEROBOT_HOME, OBS_STATE
 from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
@@ -375,6 +376,28 @@ def _aggregate_rollout_features(
     )
 
 
+def _check_rollout_dataset_destination(cfg: RolloutConfig) -> None:
+    """Fail at once if a new dataset cannot be created where configured, not after the policy loads."""
+    if cfg.dataset is None or cfg.resume:
+        return
+    repo_name = cfg.dataset.repo_id.split("/", 1)[-1]
+    if not repo_name.startswith("rollout_"):
+        raise ValueError(
+            "Dataset names for rollout must start with 'rollout_'. "
+            "Use --dataset.repo_id=<user>/rollout_<name> for policy deployment datasets."
+        )
+    root = cfg.dataset.root
+    if root is None:
+        if not cfg.dataset.no_stamp:
+            return  # Creation stamps the name with the time: a new directory.
+        root = HF_LEROBOT_HOME / cfg.dataset.repo_id
+    if Path(root).exists():
+        raise FileExistsError(
+            f"Dataset root {root} already exists: add to it with --resume=true, or record to another "
+            "--dataset.root and --dataset.repo_id"
+        )
+
+
 def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: dict) -> LeRobotDataset | None:
     """Create the local recording destination independently of policy placement."""
     dataset = None
@@ -398,13 +421,7 @@ def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: d
                 * len(robot.cameras if hasattr(robot, "cameras") else []),
             )
         else:
-            repo_name = cfg.dataset.repo_id.split("/", 1)[-1]
-            if not repo_name.startswith("rollout_"):
-                raise ValueError(
-                    "Dataset names for rollout must start with 'rollout_'. "
-                    "Use --dataset.repo_id=<user>/rollout_<name> for policy deployment datasets."
-                )
-            cfg.dataset.stamp_repo_id()
+            cfg.dataset.stamp_repo_id()  # _check_rollout_dataset_destination checked the rest.
             target_video_mb = getattr(cfg.strategy, "target_video_file_size_mb", None)
             dataset = LeRobotDataset.create(
                 cfg.dataset.repo_id,
@@ -440,9 +457,10 @@ def build_rollout_context(
 ) -> RolloutContext:
     """Wire up policy, processors, hardware, dataset, and inference engine.
 
-    The order is policy-first / hardware-last so a bad ``--policy.path``
-    fails fast without touching the robot. A missing policy configuration raises
-    ``ValueError`` before any policy access.
+    Cheap checks first, then hardware, then the policy's weights: a camera that will not open or a
+    dataset root that already exists fails in seconds, not after minutes of loading (and compiling)
+    the policy. A bad ``--policy.path`` fails earlier still, when the config is parsed. A missing
+    policy configuration raises ``ValueError`` before any policy access.
     """
     if isinstance(cfg.inference, RemoteInferenceConfig):
         return build_remote_rollout_context(
@@ -450,11 +468,10 @@ def build_rollout_context(
         )
     is_rtc = isinstance(cfg.inference, RTCInferenceConfig)
 
-    # --- 1. Policy (heavy I/O, but no hardware yet) -------------------
+    # --- 1. Settings: everything checkable without hardware or the policy's weights ---------
     policy_config = cfg.policy
     if policy_config is None:
         raise ValueError("--policy.path is required for rollout")
-    logger.info("Loading policy from '%s'...", policy_config.pretrained_path)
     # Policy constructors and custom processors must use the resolved rollout device too.
     policy_config.device = cfg.device
 
@@ -471,7 +488,83 @@ def build_rollout_context(
             "Current implementation of VQBeT does not support `mps` backend. "
             "Please use `cpu` or `cuda` backend."
         )
+    _check_rollout_dataset_destination(cfg)
 
+    # --- 2. Hardware, before the slow policy load ---------------------------------------------
+    processors = _resolve_robot_processors(
+        teleop_action_processor, robot_action_processor, robot_observation_processor
+    )
+    hardware = _connect_rollout_hardware(cfg)
+    robot_wrapper = hardware.robot_wrapper
+    robot = robot_wrapper.inner
+    try:
+        return _build_on_connected_hardware(cfg, shutdown_event, policy_config, processors, hardware)
+    except BaseException:
+        _disconnect_setup_hardware(robot, hardware.teleop)
+        raise
+
+
+def _build_on_connected_hardware(
+    cfg: RolloutConfig,
+    shutdown_event: Event,
+    policy_config: PreTrainedConfig,
+    processors: ProcessorContext,
+    hardware: HardwareContext,
+) -> RolloutContext:
+    """build_rollout_context's steps 3-5; the caller disconnects the hardware if one fails."""
+    is_rtc = isinstance(cfg.inference, RTCInferenceConfig)
+    robot_wrapper = hardware.robot_wrapper
+    robot = robot_wrapper.inner
+
+    # --- 3. Features: the robot's against the policy's config, still without its weights ------
+    # Retain position and base-velocity channels for mobile manipulators, plus cameras.
+    all_obs_features = robot.observation_features
+    observation_features_hw: dict[str, type | tuple] = {
+        k: v
+        for k, v in all_obs_features.items()
+        if isinstance(v, tuple) or (v is float and k.endswith((".pos", ".vel")))
+    }
+    policy_action_names = getattr(policy_config, "action_feature_names", None)
+    checkpoint_order = list(policy_action_names) if policy_action_names else None
+    observation_features_hw = _align_to_checkpoint_order(
+        observation_features_hw, checkpoint_order, what="state"
+    )
+    action_features_hw = {k: v for k, v in robot.action_features.items() if k.endswith((".pos", ".vel"))}
+    action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
+
+    dataset_features = _aggregate_rollout_features(
+        processors,
+        action_features_hw,
+        observation_features_hw,
+        use_videos=cfg.dataset.video if cfg.dataset else True,
+    )
+    hw_features = hw_to_dataset_features(observation_features_hw, "observation")
+    # ``action_features_hw`` is already in checkpoint order, so it *is* the dispatch order.
+    ordered_action_keys = list(action_features_hw)
+    _assert_state_matches_action_order(dataset_features, ordered_action_keys)
+
+    # Validate visual features if no rename_map is active
+    rename_map = cfg.rename_map
+    if not rename_map:
+        expected_visuals = {
+            k for k, v in (policy_config.input_features or {}).items() if v.type == FeatureType.VISUAL
+        }
+        provided_visuals = {
+            f"observation.images.{k}" for k, v in robot.observation_features.items() if isinstance(v, tuple)
+        }
+        policy_subset = expected_visuals.issubset(provided_visuals)
+        hw_subset = provided_visuals.issubset(expected_visuals)
+        if not (policy_subset or hw_subset):
+            raise ValueError(
+                f"Visual feature mismatch between policy and robot hardware.\n"
+                f"Policy expects: {expected_visuals}\n"
+                f"Robot provides: {provided_visuals}\n"
+                f"Use --rename_map to map camera names, e.g. "
+                f"""--rename_map='{{"observation.images.top": "observation.images.cam0"}}'"""
+            )
+
+    # --- 4. Policy weights: the slow part -------------------------------------------------------
+    logger.info("Loading policy from '%s'...", policy_config.pretrained_path)
     policy = _load_pretrained_policy(policy_config)
 
     if is_rtc:
@@ -506,129 +599,71 @@ def build_rollout_context(
         cfg = copy(cfg)
         cfg.use_torch_compile = False
 
-    processors = _resolve_robot_processors(
-        teleop_action_processor, robot_action_processor, robot_observation_processor
+    # --- 5. Dataset, processors and the inference engine ------------------------------------
+    dataset = _build_rollout_dataset(cfg, robot, dataset_features)
+
+    # Policy processors use recording statistics when available.
+    dataset_stats = None
+    if dataset is not None:
+        dataset_stats = rename_stats(
+            dataset.meta.stats,
+            cfg.rename_map,
+        )
+
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy_config,
+        pretrained_path=policy_config.pretrained_path,
+        pretrained_revision=policy_config.pretrained_revision,
+        dataset_stats=dataset_stats,
+        preprocessor_overrides={
+            "device_processor": {"device": cfg.device},
+            "rename_observations_processor": {"rename_map": cfg.rename_map},
+        },
     )
-    hardware = _connect_rollout_hardware(cfg)
-    robot_wrapper = hardware.robot_wrapper
-    robot = robot_wrapper.inner
 
-    try:
-        # Retain position and base-velocity channels for mobile manipulators, plus cameras.
-        all_obs_features = robot.observation_features
-        observation_features_hw: dict[str, type | tuple] = {
-            k: v
-            for k, v in all_obs_features.items()
-            if isinstance(v, tuple) or (v is float and k.endswith((".pos", ".vel")))
-        }
-        policy_action_names = getattr(policy_config, "action_feature_names", None)
-        checkpoint_order = list(policy_action_names) if policy_action_names else None
-        observation_features_hw = _align_to_checkpoint_order(
-            observation_features_hw, checkpoint_order, what="state"
-        )
-        action_features_hw = {k: v for k, v in robot.action_features.items() if k.endswith((".pos", ".vel"))}
-        action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
+    # Keep relative-action anchors fixed while the local policy's queued chunk drains.
+    bind_relative_anchor(policy, preprocessor)
 
-        dataset_features = _aggregate_rollout_features(
-            processors,
-            action_features_hw,
-            observation_features_hw,
-            use_videos=cfg.dataset.video if cfg.dataset else True,
-        )
-        hw_features = hw_to_dataset_features(observation_features_hw, "observation")
-        # ``action_features_hw`` is already in checkpoint order, so it *is* the dispatch order.
-        ordered_action_keys = list(action_features_hw)
-        _assert_state_matches_action_order(dataset_features, ordered_action_keys)
+    logger.info(
+        "Creating inference engine (type=%s)...",
+        cfg.inference.type if hasattr(cfg.inference, "type") else "sync",
+    )
+    task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
+    inference_strategy = create_inference_engine(
+        cfg.inference,
+        policy=policy,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
+        robot_wrapper=robot_wrapper,
+        dataset_features=dataset_features,
+        ordered_action_keys=ordered_action_keys,
+        task=task_str,
+        fps=cfg.fps,
+        device=cfg.device,
+        use_torch_compile=torch_compile_active,
+        compile_warmup_inferences=cfg.compile_warmup_inferences,
+        shutdown_event=shutdown_event,
+    )
+    _attach_planner(cfg, inference_strategy, robot_wrapper, preprocessor, policy_config)
 
-        # Validate visual features if no rename_map is active
-        rename_map = cfg.rename_map
-        if not rename_map:
-            expected_visuals = {
-                k for k, v in (policy_config.input_features or {}).items() if v.type == FeatureType.VISUAL
-            }
-            provided_visuals = {
-                f"observation.images.{k}"
-                for k, v in robot.observation_features.items()
-                if isinstance(v, tuple)
-            }
-            policy_subset = expected_visuals.issubset(provided_visuals)
-            hw_subset = provided_visuals.issubset(expected_visuals)
-            if not (policy_subset or hw_subset):
-                raise ValueError(
-                    f"Visual feature mismatch between policy and robot hardware.\n"
-                    f"Policy expects: {expected_visuals}\n"
-                    f"Robot provides: {provided_visuals}\n"
-                    f"Use --rename_map to map camera names, e.g. "
-                    f"""--rename_map='{{"observation.images.top": "observation.images.cam0"}}'"""
-                )
-
-        dataset = _build_rollout_dataset(cfg, robot, dataset_features)
-
-        # Policy processors use recording statistics when available.
-        dataset_stats = None
-        if dataset is not None:
-            dataset_stats = rename_stats(
-                dataset.meta.stats,
-                cfg.rename_map,
-            )
-
-        preprocessor, postprocessor = make_pre_post_processors(
-            policy_cfg=policy_config,
-            pretrained_path=policy_config.pretrained_path,
-            pretrained_revision=policy_config.pretrained_revision,
-            dataset_stats=dataset_stats,
-            preprocessor_overrides={
-                "device_processor": {"device": cfg.device},
-                "rename_observations_processor": {"rename_map": cfg.rename_map},
-            },
-        )
-
-        # Keep relative-action anchors fixed while the local policy's queued chunk drains.
-        bind_relative_anchor(policy, preprocessor)
-
-        logger.info(
-            "Creating inference engine (type=%s)...",
-            cfg.inference.type if hasattr(cfg.inference, "type") else "sync",
-        )
-        task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
-        inference_strategy = create_inference_engine(
-            cfg.inference,
+    logger.info("Rollout context assembled successfully")
+    return RolloutContext(
+        runtime=RuntimeContext(cfg=cfg, shutdown_event=shutdown_event),
+        hardware=hardware,
+        policy=PolicyContext(
             policy=policy,
             preprocessor=preprocessor,
             postprocessor=postprocessor,
-            robot_wrapper=robot_wrapper,
+            inference=inference_strategy,
+        ),
+        processors=processors,
+        data=DatasetContext(
+            dataset=dataset,
             dataset_features=dataset_features,
+            hw_features=hw_features,
             ordered_action_keys=ordered_action_keys,
-            task=task_str,
-            fps=cfg.fps,
-            device=cfg.device,
-            use_torch_compile=torch_compile_active,
-            compile_warmup_inferences=cfg.compile_warmup_inferences,
-            shutdown_event=shutdown_event,
-        )
-        _attach_planner(cfg, inference_strategy, robot_wrapper, preprocessor, policy_config)
-
-        logger.info("Rollout context assembled successfully")
-        return RolloutContext(
-            runtime=RuntimeContext(cfg=cfg, shutdown_event=shutdown_event),
-            hardware=hardware,
-            policy=PolicyContext(
-                policy=policy,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                inference=inference_strategy,
-            ),
-            processors=processors,
-            data=DatasetContext(
-                dataset=dataset,
-                dataset_features=dataset_features,
-                hw_features=hw_features,
-                ordered_action_keys=ordered_action_keys,
-            ),
-        )
-    except BaseException:
-        _disconnect_setup_hardware(robot, hardware.teleop)
-        raise
+        ),
+    )
 
 
 def _feature_spec(name: str, feature: dict, semantics: str) -> FeatureSpec:
