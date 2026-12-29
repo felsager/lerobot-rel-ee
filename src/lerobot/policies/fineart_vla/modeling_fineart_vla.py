@@ -1041,8 +1041,12 @@ class FineARTVLAPolicy(PI05Policy):
             )
         logit = self._progress_logit(query_hidden)
         target = target.view(-1).to(logit.dtype)
-        per_sample = functional.binary_cross_entropy_with_logits(logit, target, reduction="none")
-        trained = None if text_labels is None else (text_labels != -100).any(dim=1)
+        # A NaN progress is unknown, as in real datasets (demonstrations, DAgger corrections): it trains nothing.
+        known = ~target.isnan()
+        per_sample = functional.binary_cross_entropy_with_logits(
+            logit, target.nan_to_num(0.0), reduction="none"
+        )
+        trained = known if text_labels is None else known & (text_labels != -100).any(dim=1)
         return _reduce_action_loss(per_sample, trained, reduction)
 
     def _progress_logit(self, query_hidden: Tensor) -> Tensor:

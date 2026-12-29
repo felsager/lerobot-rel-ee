@@ -311,6 +311,33 @@ def test_labels_only_samples_without_subtasks_train_progress_but_no_actions(monk
     assert list(losses) == ["progress"]
 
 
+@pytest.mark.parametrize("subtasks", [True, False])
+def test_an_unknown_progress_trains_nothing(monkeypatch, subtasks):
+    # Real datasets (demonstrations, DAgger corrections) have no progress label: theirs is NaN, so they
+    # still merge with isaac_nist's.
+    if subtasks:
+        policy, batch, trained = _policy(monkeypatch), _batch(), [2]  # Sample 1 predicts actions.
+    else:
+        options = {"use_pi05_action_prompt": True, "text_loss_weight": 0.0}
+        policy, batch, trained = _policy(monkeypatch, **options), _task_prompt_batch(), [1, 2]
+    batch[PART_PROGRESS][0] = float("nan")
+    progress, losses = _predictions(policy, batch, monkeypatch)
+    expected = nn.functional.binary_cross_entropy(progress[trained], batch[PART_PROGRESS][trained, 0])
+    torch.testing.assert_close(losses["progress"].detach(), expected)
+    policy.zero_grad()
+    losses["progress"].backward()
+    assert policy.model.progress_head.weight.grad.isfinite().all()
+
+    # A batch with no known progress has no progress loss, and its gradient is zero, not NaN.
+    batch[PART_PROGRESS][:] = float("nan")
+    policy.zero_grad()
+    torch.manual_seed(3)
+    losses = policy._compute_losses(batch, "mean")
+    assert losses["progress"].item() == 0
+    losses["progress"].backward()
+    assert (policy.model.progress_head.weight.grad == 0).all()
+
+
 def test_no_head_by_default(monkeypatch):
     policy = _policy(monkeypatch, progress=0.0)
     assert not any("progress" in name for name, _ in policy.named_parameters())

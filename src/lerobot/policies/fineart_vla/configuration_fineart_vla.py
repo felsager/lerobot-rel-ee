@@ -123,7 +123,8 @@ class FineARTVLAConfig(PI05Config):
     """Weight of the auxiliary progress loss (binary cross-entropy): a learned query token reads the images and
     the instruction and predicts the dataset's ``part.progress``. With recipe prompts it trains on the samples
     that predict the subtask only, as the others are prompted with it; without (``use_pi05_action_prompt``,
-    or no recipe) on all samples. ``0`` builds no head."""
+    or no recipe) on all samples. A NaN ``part.progress`` is unknown, as in real datasets, and trains nothing.
+    ``0`` builds no head."""
 
     # Knowledge insulation detaches VLM K/V from action-loss gradients (paper §III.B).
     knowledge_insulation: bool = True
