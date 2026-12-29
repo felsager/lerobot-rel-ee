@@ -49,7 +49,8 @@ class DatasetConfig:
     # Sample training task text from this file in meta/ of the selected dataset revision, e.g. paraphrases.json.
     paraphrases: str | None = None
     # Share of the recipe's subtask-prediction samples (no actions) on frames where another part has a next subtask
-    # (meta/parts.json) that ask about that part instead; blend weights are unchanged. 0 disables.
+    # (meta/parts.json) that ask about that part instead; blend weights are unchanged. Without recipe prompts, a
+    # share of all such samples, which then train that part's progress only. 0 disables.
     other_part_share: float = 0.0
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_video_backend)

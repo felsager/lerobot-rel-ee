@@ -12,6 +12,8 @@ import json
 import random
 from pathlib import Path
 
+import torch
+
 from lerobot.utils.constants import LABELS_ONLY, LANGUAGE_PERSISTENT, PART_PROGRESS
 
 from .language_render import is_labels_only, select_component
@@ -24,17 +26,18 @@ PARTS_STAGE = "parts.stage"  # (P,) index in the stage list of each part's next 
 class OtherPartTasks:
     """Of the samples the recipe renders without actions (subtask prediction), a ``share`` of those where another
     part has a next subtask ask about that part: its task, its subtask as the text target and its progress as the
-    progress target. The recipe's blend weights stay as they are. Apply before paraphrases, which match canonical
-    tasks.
+    progress target. The recipe's blend weights stay as they are. Without a recipe (prompts that are the task), a
+    ``share`` of all such samples asks about that part and becomes labels-only: progress only, no actions. Each
+    access draws afresh. Apply before paraphrases, which match canonical tasks.
 
     meta/parts.json: ``{"stages": [...], "parts": {name: {"task": ..., "subtasks": {stage: text}}}}``.
     """
 
-    def __init__(self, path: str | Path, share: float, recipe: TrainingRecipe) -> None:
+    def __init__(self, path: str | Path, share: float, recipe: TrainingRecipe | None) -> None:
         if not 0 < share <= 1:
             raise ValueError(f"share must be in (0, 1], got {share}")
-        components = recipe.blend.values() if recipe.blend is not None else [recipe]
-        if all(component.trains_actions for component in components):
+        components = [] if recipe is None else recipe.blend.values() if recipe.blend is not None else [recipe]
+        if recipe is not None and all(component.trains_actions for component in components):
             raise ValueError("Asking about other parts needs a recipe component without actions")
         meta = json.loads(Path(path).read_text())
         self.stages: list[str] = meta["stages"]
@@ -48,13 +51,28 @@ class OtherPartTasks:
             return
         task, stages = self.tasks.index(item["task"]), item[PARTS_STAGE]
         others = [k for k in range(len(self.tasks)) if k != task and stages[k] >= 0]
-        component = select_component(self.recipe, int(item["index"]), is_labels_only(item.get(LABELS_ONLY)))
-        if not others or component is None or component.trains_actions or random.random() >= self.share:
+        if self.recipe is None:
+            asks = bool(others)
+        else:
+            labels_only = is_labels_only(item.get(LABELS_ONLY))
+            component = select_component(self.recipe, int(item["index"]), labels_only)
+            asks = bool(others) and component is not None and not component.trains_actions
+        if not asks or random.random() >= self.share:
             return
         k = random.choice(others)
-        subtask = self.subtasks[k][self.stages[int(stages[k])]]
-        # The episode's language rows describe the instructed part, so the other part's subtask replaces them.
-        row = {"role": "assistant", "content": subtask, "style": "subtask", "timestamp": 0.0, "camera": None}
-        item[LANGUAGE_PERSISTENT] = [{**row, "tool_calls": None}]
+        if self.recipe is None:
+            # The actions are the instructed part's, so asking about another part trains its progress only.
+            item[LABELS_ONLY] = torch.ones_like(item[LABELS_ONLY])
+        else:
+            subtask = self.subtasks[k][self.stages[int(stages[k])]]
+            # The episode's language rows describe the instructed part, so the other part's subtask replaces them.
+            row = {
+                "role": "assistant",
+                "content": subtask,
+                "style": "subtask",
+                "timestamp": 0.0,
+                "camera": None,
+            }
+            item[LANGUAGE_PERSISTENT] = [{**row, "tool_calls": None}]
         item["task"] = self.tasks[k]
         item[PART_PROGRESS] = item[PARTS_PROGRESS][k].reshape_as(item[PART_PROGRESS])  # loaders give it as ()

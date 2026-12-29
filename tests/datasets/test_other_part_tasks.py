@@ -21,7 +21,7 @@ from lerobot.datasets.task_paraphrases import TaskParaphrases  # noqa: E402
 from lerobot.lerobot_types import TransitionKey  # noqa: E402
 from lerobot.processor.converters import create_transition  # noqa: E402
 from lerobot.processor.render_messages_processor import RenderTrainingMessagesStep  # noqa: E402
-from lerobot.utils.constants import LANGUAGE_PERSISTENT, PART_PROGRESS  # noqa: E402
+from lerobot.utils.constants import LABELS_ONLY, LANGUAGE_PERSISTENT, PART_PROGRESS  # noqa: E402
 
 STAGES = ["approach", "insert", "home"]
 PARTS = {
@@ -65,6 +65,7 @@ def item(index, stages=(0, 2, -1), task="assemble the gear"):
         "parts.stage": torch.tensor(stages, dtype=torch.float32),
         "parts.progress": torch.tensor([0.0, 1.0, 0.05]),
         PART_PROGRESS: torch.tensor([0.0]),
+        LABELS_ONLY: torch.zeros(2, 1, dtype=torch.bool),
         LANGUAGE_PERSISTENT: [SUBTASK_ROW],
     }
 
@@ -138,6 +139,40 @@ def test_rejects_invalid_settings(tmp_path, share, recipe, match):
         relabeller(tmp_path, share, recipe)
 
 
+def test_without_a_recipe_asks_any_sample_and_trains_its_progress_only(tmp_path):
+    sample = item(next(index for index in range(100) if select_component(RECIPE, index).trains_actions))
+
+    relabeller(tmp_path, recipe=None).apply(sample)
+
+    assert sample["task"] == "assemble the peg"
+    assert sample[PART_PROGRESS].tolist() == [1.0]
+    assert sample[LABELS_ONLY].all() and sample[LABELS_ONLY].shape == (2, 1)
+    assert sample[LANGUAGE_PERSISTENT] == [SUBTASK_ROW]  # no subtask is rendered
+
+
+def test_without_a_recipe_draws_afresh_at_each_access(tmp_path):
+    random.seed(0)
+    parts = relabeller(tmp_path, share=0.15, recipe=None)
+    asked = []
+    for _ in range(4000):
+        sample = item(7)  # the same frame each time
+        parts.apply(sample)
+        asked.append(sample["task"] != "assemble the gear")
+        assert sample[LABELS_ONLY].all() == asked[-1]
+    assert sum(asked) / len(asked) == pytest.approx(0.15, abs=0.02)
+
+
+@pytest.mark.parametrize(
+    ("stages", "task"), [((0, -1, -1), "assemble the gear"), ((0, 2, 0), "an unlisted task")]
+)
+def test_without_a_recipe_leaves_other_frames_unchanged(tmp_path, stages, task):
+    sample = item(7, stages, task)
+
+    relabeller(tmp_path, recipe=None).apply(sample)
+
+    assert sample["task"] == task and not sample[LABELS_ONLY].any()
+
+
 def test_renders_the_other_part_as_a_subtask_prediction(tmp_path):
     sample = item(subtask_indices(100)[0])
     relabeller(tmp_path).apply(sample)
@@ -156,13 +191,16 @@ def test_renders_the_other_part_as_a_subtask_prediction(tmp_path):
     assert data["target_message_indices"] == [1]
 
 
-def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypatch):
+def _parts_training_config(tmp_path, **policy):
+    """A two-episode dataset with per-part labels and a paraphrase bank, and a training config asking about other
+    parts; ``policy`` overrides the policy config."""
     root = tmp_path / "dataset"
     features = {
         "action": {"dtype": "float32", "shape": (2,), "names": None},
         "parts.stage": {"dtype": "float32", "shape": (3,), "names": None},
         "parts.progress": {"dtype": "float32", "shape": (3,), "names": None},
         PART_PROGRESS: {"dtype": "float32", "shape": (1,), "names": None},
+        LABELS_ONLY: {"dtype": "bool", "shape": (1,), "names": None},
     }
     dataset = LeRobotDataset.create(
         repo_id="test/parts", fps=10, root=root, features=features, use_videos=False
@@ -173,6 +211,7 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
             frame |= {
                 "parts.progress": np.array([0, 1, 0.05], np.float32),
                 PART_PROGRESS: np.zeros(1, np.float32),
+                LABELS_ONLY: np.zeros(1, bool),
             }
             dataset.add_frame({**frame, "task": "assemble the gear"})
         dataset.save_episode()
@@ -180,7 +219,7 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
     (root / "meta" / "parts.json").write_text(json.dumps({"stages": STAGES, "parts": PARTS}))
     bank = {"assemble the {name}": ["assemble the {name}", "fit the {name}"]}
     (root / "meta" / "paraphrases.json").write_text(json.dumps(bank))
-    config = SimpleNamespace(
+    return SimpleNamespace(
         dataset=DatasetConfig(
             repo_id="test/parts",
             root=str(root),
@@ -204,6 +243,7 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
                     },
                 }
             },
+            **policy,
         ),
         seed=42,
         num_workers=0,
@@ -211,6 +251,10 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
         rename_map={},
         resume=False,
     )
+
+
+def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypatch):
+    config = _parts_training_config(tmp_path)
     monkeypatch.setattr(random, "choice", lambda values: values[-1])
 
     train, evaluation = make_train_eval_datasets(config)
@@ -226,3 +270,20 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
     # Asked and unasked samples share one batch.
     assert {item[PART_PROGRESS].shape for item in items} == {torch.Size([])}
     assert evaluation.text_augmentations == ()
+
+
+def test_factory_without_recipe_prompts_asks_for_progress_only(tmp_path, monkeypatch):
+    config = _parts_training_config(tmp_path, use_pi05_action_prompt=True, progress_loss_weight=1.0)
+    monkeypatch.setattr(random, "choice", lambda values: values[-1])
+
+    train, _ = make_train_eval_datasets(config)
+
+    assert train.text_augmentations[0].recipe is None
+    items = [train[i] for i in range(len(train))]
+    assert all(item["task"] == "fit the peg" and item[LABELS_ONLY].all() for item in items)
+
+
+def test_factory_refuses_other_parts_without_recipe_prompts_or_progress(tmp_path):
+    """Without recipe prompts the other part's samples can only train progress."""
+    with pytest.raises(ValueError, match="progress_loss_weight"):
+        make_train_eval_datasets(_parts_training_config(tmp_path, use_pi05_action_prompt=True))

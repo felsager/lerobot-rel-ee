@@ -333,12 +333,23 @@ def make_dataset(
     augmentations = []
     if cfg.dataset.other_part_share > 0:
         option = f"dataset.other_part_share={cfg.dataset.other_part_share}"
-        recipe = getattr(cfg.trainable_config, "recipe", None)
-        if recipe is None:
-            raise ValueError(f"{option} needs a policy with a training recipe")
+        policy = cfg.trainable_config
+        recipe = None if getattr(policy, "use_pi05_action_prompt", False) else getattr(policy, "recipe", None)
+        # Without recipe prompts the other part's samples become labels-only: they train progress, never actions.
+        if recipe is None and not (
+            getattr(policy, "progress_loss_weight", 0) > 0 and LABELS_ONLY in dataset.meta.features
+        ):
+            raise ValueError(
+                f"{option} without recipe prompts trains the other part's progress only: it needs "
+                f"progress_loss_weight > 0 and the dataset column {LABELS_ONLY!r}"
+            )
         path = _metadata_file(dataset, "parts.json", option)
         augmentations.append(
-            OtherPartTasks(path, cfg.dataset.other_part_share, TrainingRecipe.from_dict(recipe))
+            OtherPartTasks(
+                path,
+                cfg.dataset.other_part_share,
+                None if recipe is None else TrainingRecipe.from_dict(recipe),
+            )
         )
     if cfg.dataset.paraphrases:
         # After asking about another part, which matches canonical tasks.
