@@ -46,8 +46,8 @@ class DatasetConfig:
     exclude_episodes: list[int] | None = None
     image_transforms: ImageTransformsConfig = field(default_factory=ImageTransformsConfig)
     revision: str | None = None
-    # Sample training task text from meta/paraphrases.json in the selected dataset revision.
-    paraphrases: bool = False
+    # Sample training task text from this file in meta/ of the selected dataset revision, e.g. paraphrases.json.
+    paraphrases: str | None = None
     # Share of the recipe's subtask-prediction samples (no actions) on frames where another part has a next subtask
     # (meta/parts.json) that ask about that part instead; blend weights are unchanged. 0 disables.
     other_part_share: float = 0.0
@@ -97,6 +97,9 @@ class DatasetConfig:
             )
         if not (0.0 <= self.eval_split < 1.0):
             raise ValueError(f"eval_split must be in [0.0, 1.0), got {self.eval_split}")
+        name = self.paraphrases
+        if name is not None and ("/" in name or not name.endswith(".json")):
+            raise ValueError(f"paraphrases must name a JSON file in meta/, got {name!r}")
         self.streaming_sampling_strategy = StreamingSamplingStrategy(self.streaming_sampling_strategy)
         if self.streaming_episode_pool_size is not None and self.streaming_episode_pool_size <= 0:
             raise ValueError("streaming_episode_pool_size must be positive")

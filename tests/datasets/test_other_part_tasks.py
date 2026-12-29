@@ -182,7 +182,11 @@ def test_factory_relabels_before_paraphrasing_in_both_splits(tmp_path, monkeypat
     (root / "meta" / "paraphrases.json").write_text(json.dumps(bank))
     config = SimpleNamespace(
         dataset=DatasetConfig(
-            repo_id="test/parts", root=str(root), paraphrases=True, other_part_share=1.0, eval_split=0.5
+            repo_id="test/parts",
+            root=str(root),
+            paraphrases="paraphrases.json",
+            other_part_share=1.0,
+            eval_split=0.5,
         ),
         trainable_config=SimpleNamespace(
             observation_delta_indices=None,

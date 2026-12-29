@@ -342,7 +342,8 @@ def make_dataset(
         )
     if cfg.dataset.paraphrases:
         # After asking about another part, which matches canonical tasks.
-        path = _metadata_file(dataset, "paraphrases.json", "dataset.paraphrases=true")
+        option = f"dataset.paraphrases={cfg.dataset.paraphrases}"
+        path = _metadata_file(dataset, cfg.dataset.paraphrases, option)
         augmentations.append(TaskParaphrases(path))
     dataset.text_augmentations = tuple(augmentations)
 

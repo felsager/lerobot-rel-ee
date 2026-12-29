@@ -131,7 +131,7 @@ def training_config(tmp_path):
         dataset=DatasetConfig(
             repo_id="test/paraphrases",
             root=str(root),
-            paraphrases=True,
+            paraphrases="paraphrases.json",
             use_imagenet_stats=False,
             video_backend="pyav",
         ),
@@ -151,9 +151,9 @@ def test_map_access_paths_preserve_chunks_and_dataset_files(training_config, mon
     original = {
         path: hashlib.sha256(path.read_bytes()).digest() for path in root.rglob("*") if path.is_file()
     }
-    training_config.dataset.paraphrases = False
+    training_config.dataset.paraphrases = None
     canonical = make_dataset(training_config)
-    training_config.dataset.paraphrases = True
+    training_config.dataset.paraphrases = "paraphrases.json"
     augmented = make_dataset(training_config)
     monkeypatch.setattr(random, "choice", lambda values: values[-1])
     expected_task = REPLACEMENTS[-1].format(object="red block")
@@ -218,15 +218,18 @@ def test_missing_metadata_bank_requires_explicit_opt_in(training_config, streami
     (Path(training_config.dataset.root) / "meta" / "paraphrases.json").unlink()
     with pytest.raises(FileNotFoundError, match="meta/paraphrases.json"):
         make_dataset(training_config)
-    training_config.dataset.paraphrases = False
+    training_config.dataset.paraphrases = None
     assert make_dataset(training_config).text_augmentations == ()
     download.assert_called_once()
 
 
-def test_paraphrases_boolean_cli_flag():
-    cfg = draccus.parse(DatasetConfig, args=["--repo_id=test/paraphrases", "--paraphrases=true"])
-    assert cfg.paraphrases is True
-    assert DatasetConfig(repo_id="test/paraphrases").paraphrases is False
+def test_paraphrases_cli_names_a_meta_file():
+    args = ["--repo_id=test/paraphrases", "--paraphrases=paraphrases_subtasks.json"]
+    assert draccus.parse(DatasetConfig, args=args).paraphrases == "paraphrases_subtasks.json"
+    assert DatasetConfig(repo_id="test/paraphrases").paraphrases is None
+    for value in ("true", "meta/paraphrases.json"):
+        with pytest.raises(ValueError, match="name a JSON file in meta/"):
+            DatasetConfig(repo_id="test/paraphrases", paraphrases=value)
 
 
 def test_uses_resolved_dataset_metadata_root(training_config, tmp_path, monkeypatch):
@@ -377,7 +380,7 @@ def test_fineart_recipe_paraphrases_inputs_but_not_planner_targets(training_conf
     assert [m["content"] for m in render(planner, item)] == [TASK, "grasp the red block"]
     assert [m["content"] for m in render(actor, item)] == ["grasp the red block"]
 
-    # Without the flag, the renderer sees the stored annotations unchanged.
-    training_config.dataset.paraphrases = False
+    # Without a bank, the renderer sees the stored annotations unchanged.
+    training_config.dataset.paraphrases = None
     canonical = make_dataset(training_config)[4]
     assert [m["content"] for m in render(actor, canonical)] == ["place the red block on the marker"]
