@@ -1446,6 +1446,68 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
     assert _recorded_actions(dataset) == [1.0, 42.0, 42.0, 42.0]
 
 
+@pytest.mark.parametrize("record_autonomous", [True, False])
+@pytest.mark.parametrize("autosteer", [True, False])
+def test_dagger_autosteer_asks_each_autonomous_segment_for_a_subtask_before_it_moves(
+    record_autonomous, autosteer
+):
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    # A policy whose actions follow subtask prompts must not act on the bare task, nor, after a correction,
+    # on the subtask from before it: the scene has changed.
+    strategy = DAggerStrategy(
+        DAggerStrategyConfig(
+            record_autonomous=record_autonomous, num_episodes=5, smooth_handover=False, autosteer=autosteer
+        )
+    )
+    schedule = {4: "pause_resume", 5: "correction", 7: "correction", 8: "pause_resume"}
+
+    def on_tick(n):
+        if (event := schedule.get(n)) is not None:
+            strategy._events.request_transition(event)
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=14, on_tick=on_tick)
+    ctx.runtime.cfg.autosteer_interval_s = 1.0
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.0}
+    engine = ctx.policy.inference
+    strategy._engine = engine
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+
+    strategy.run(ctx)
+
+    calls = [
+        name for name, *_ in engine.mock_calls if name in ("reset", "start_autosteer", "pump_query", "resume")
+    ]
+    if not autosteer:
+        engine.start_autosteer.assert_not_called()
+        return
+    # The run's first segment and the one after the correction each start the sequencer after the reset,
+    # whose dropped queue would lose the turn, and queue its turn before the resume.
+    starts = [i for i, name in enumerate(calls) if name == "start_autosteer"]
+    assert len(starts) == 2
+    for start in starts:
+        assert calls[start - 1] == "reset"
+        assert calls[start + 1 : start + 3] == ["pump_query", "resume"]
+    assert engine.start_autosteer.call_args_list[0].args == ("task", 1.0)
+    # The turn is queued from a processed observation: without one the sequencer does not advance.
+    assert all(call.args[0] is not None for call in engine.pump_query.call_args_list)
+
+
+def test_dagger_autosteer_needs_a_policy_that_generates_subtasks():
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=1)
+    engine = ctx.policy.inference
+    engine.supports_text_queries = False
+    with pytest.raises(ValueError, match="autosteer"):
+        DAggerStrategy(DAggerStrategyConfig(autosteer=True)).setup(ctx)
+    engine.start.assert_not_called()  # Refused before the engine starts.
+
+
 # ---------------------------------------------------------------------------
 # Cadence summaries through the real strategy loops
 # ---------------------------------------------------------------------------

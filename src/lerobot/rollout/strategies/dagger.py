@@ -266,6 +266,14 @@ class DAggerStrategy(RolloutStrategy):
 
     def setup(self, ctx: RolloutContext) -> None:
         """Initialise the inference engine and input device listener."""
+        if self.config.autosteer:
+            engine = ctx.policy.inference
+            if not engine.supports_text_queries:
+                raise ValueError(
+                    "--strategy.autosteer=true needs a policy or text backend that generates subtasks"
+                )
+            if error := engine.text_input_error(self._autosteer_goal(ctx)):
+                raise ValueError(f"--strategy.autosteer=true needs a task to plan for: {error}")
         self._init_engine(ctx)
         dataset_cfg = self._require_dataset_cfg(ctx.runtime.cfg)
         if self.config.num_episodes is None:
@@ -370,6 +378,7 @@ class DAggerStrategy(RolloutStrategy):
         engine.reset()
         interpolator.reset()
         events.reset()
+        self._start_autosteer(ctx)
         engine.resume()
 
         last_action: RobotAction | None = None
@@ -559,6 +568,7 @@ class DAggerStrategy(RolloutStrategy):
         engine.reset()
         interpolator.reset()
         events.reset()
+        self._start_autosteer(ctx)
         engine.resume()
 
         last_action: RobotAction | None = None
@@ -781,6 +791,7 @@ class DAggerStrategy(RolloutStrategy):
             logger.info("Resuming autonomous mode - resetting engine and interpolator")
             interpolator.reset()
             engine.reset()
+            self._start_autosteer(ctx)
             engine.resume()
 
             # release teleop before resuming the policy
@@ -797,6 +808,31 @@ class DAggerStrategy(RolloutStrategy):
         # start-up, so the group spanning them legitimately runs over.
         if timer is not None:
             timer.restart()
+
+    # ------------------------------------------------------------------
+    # Policy-generated subtasks (autosteer)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _autosteer_goal(ctx: RolloutContext) -> str:
+        """The task the policy plans its subtasks for: the one the dataset records."""
+        cfg = ctx.runtime.cfg
+        return cfg.dataset.single_task if cfg.dataset else cfg.task
+
+    def _start_autosteer(self, ctx: RolloutContext) -> None:
+        """With ``autosteer``, queue the first subtask of an autonomous segment before the engine resumes.
+
+        Called after the engine reset, which drops a queued turn and the published observation, and before
+        the resume. The turn is then queued before the worker sees its next observation, so it answers it
+        before planning the segment's first chunk. Starting
+        again also discards a turn from the previous segment that is still being generated.
+        """
+        if not self.config.autosteer:
+            return
+        engine = self._require_engine()
+        engine.start_autosteer(self._autosteer_goal(ctx), ctx.runtime.cfg.autosteer_interval_s)
+        observation = ctx.hardware.robot_wrapper.get_observation()
+        engine.pump_query(ctx.processors.robot_observation_processor(observation))
 
     # ------------------------------------------------------------------
     # Background push (shared by both modes)

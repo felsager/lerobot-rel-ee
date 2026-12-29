@@ -248,6 +248,11 @@ class DAggerStrategyConfig(RolloutStrategyConfig):
     # pose on engage: the handover is already continuous there, and the blocking
     # interpolation only delays the start of the correction.
     smooth_handover: bool = True
+    # Let the policy turn the task into its own subtasks every ``--autosteer_interval_s``, as ``/autosteer``
+    # does in an interactive session: for policies whose actions follow subtask prompts. Each autonomous
+    # segment, the first and every one after a correction, asks for its first subtask before it moves, so
+    # the policy acts on the scene in front of it, not on the bare task or the subtask before the correction.
+    autosteer: bool = False
     input_device: str = "keyboard"
     keyboard: DAggerKeyboardConfig = field(default_factory=DAggerKeyboardConfig)
     pedal: DAggerPedalConfig = field(default_factory=DAggerPedalConfig)

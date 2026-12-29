@@ -168,6 +168,7 @@ Where the robot supports the rollout position hold, a pause refreshes the last p
 | `--strategy.upload_every_n_episodes` | Push to Hub every N episodes (default: 5)                                                                                                                      |
 | `--strategy.input_device`            | Input device: `keyboard` or `pedal` (default: keyboard)                                                                                                        |
 | `--strategy.smooth_handover`         | Smoothly hand control over at pause / correction start (default: true). Disable for clutch-style teleops that re-reference at the current robot pose on engage |
+| `--strategy.autosteer`               | Policy picks its subtasks every `--autosteer_interval_s`, as `/autosteer` does (default: false); each autonomous segment asks for one before moving            |
 | `--teleop.type`                      | **Required.** Teleoperator type                                                                                                                                |
 
 ### Episodic (`--strategy.type=episodic`)
