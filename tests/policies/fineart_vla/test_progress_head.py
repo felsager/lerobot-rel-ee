@@ -36,6 +36,7 @@ from lerobot.utils.constants import (  # noqa: E402
     ACTION_CODE_TOKEN_MASK,
     ACTION_TOKEN_MASK,
     ACTION_TOKENS,
+    LABELS_ONLY,
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_TOKENS,
     PART_PROGRESS,
@@ -258,12 +259,56 @@ def test_progress_label_reaches_the_policy_batch():
     )
 
 
-@pytest.mark.parametrize(
-    "options", [{"text_loss_weight": 0.0}, {"recipe": None, "enable_fast_action_loss": False}]
-)
-def test_progress_requires_subtask_supervision(options):
+def test_progress_with_recipe_prompts_requires_subtask_supervision():
     with pytest.raises(ValueError, match="progress_loss_weight"):
-        FineARTVLAConfig(device="cpu", progress_loss_weight=1.0, **options)
+        FineARTVLAConfig(device="cpu", progress_loss_weight=1.0, text_loss_weight=0.0)
+    FineARTVLAConfig(device="cpu", progress_loss_weight=1.0, recipe=None, enable_fast_action_loss=False)
+
+
+def _task_prompt_batch(labels_only=(False, False, False)):
+    """PI0.5 task prompts: no subtask, no text target and no recipe routing."""
+    batch = _batch()
+    del batch["text_labels"], batch["predict_actions"]
+    batch[OBS_LANGUAGE_ATTENTION_MASK] = torch.arange(LENGTH).expand(3, -1) < PROMPT
+    batch[LABELS_ONLY] = torch.tensor(labels_only)[:, None]
+    return batch
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_progress_without_subtasks_trains_on_all_samples(monkeypatch, fast):
+    options = {"use_pi05_action_prompt": True, "text_loss_weight": 0.0, "enable_fast_action_loss": fast}
+    policy = _policy(monkeypatch, **options)
+    batch = _task_prompt_batch()
+    progress, losses = _predictions(policy, batch, monkeypatch)
+    assert list(losses) == (["flow", "fast_action", "progress"] if fast else ["flow", "progress"])
+    expected = nn.functional.binary_cross_entropy(progress, batch[PART_PROGRESS][:, 0])
+    torch.testing.assert_close(losses["progress"].detach(), expected)
+
+    # It reads the whole task prompt, and predicts at runtime what it was trained on.
+    changed = dict(batch)
+    changed[OBS_LANGUAGE_TOKENS] = batch[OBS_LANGUAGE_TOKENS].clone()
+    changed[OBS_LANGUAGE_TOKENS][:, PROMPT - 1] += 1
+    assert (_predictions(policy, changed, monkeypatch)[0] - progress).abs().min() > 1e-6
+    torch.testing.assert_close(policy.predict_progress(batch), progress)
+
+    # Knowledge insulation keeps the flow loss out of the VLM, not the progress loss.
+    total, metrics = policy(batch)
+    assert "progress_loss" in metrics
+    total.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.shared_vlm_parameters())
+
+
+def test_labels_only_samples_without_subtasks_train_progress_but_no_actions(monkeypatch):
+    policy = _policy(monkeypatch, use_pi05_action_prompt=True, text_loss_weight=0.0)
+    torch.manual_seed(3)
+    losses = policy._compute_losses(_task_prompt_batch(labels_only=(False, True, False)), "none")
+    for name in ("flow", "fast_action"):
+        assert losses[name][1] == 0 and (losses[name][[0, 2]] > 0).all()
+    assert (losses["progress"] > 0).all()
+
+    # A batch of labels-only samples still trains progress.
+    losses = policy._compute_losses(_task_prompt_batch(labels_only=(True, True, True)), "mean")
+    assert list(losses) == ["progress"]
 
 
 def test_no_head_by_default(monkeypatch):

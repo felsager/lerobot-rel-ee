@@ -121,8 +121,9 @@ class FineARTVLAConfig(PI05Config):
 
     progress_loss_weight: float = 0.0
     """Weight of the auxiliary progress loss (binary cross-entropy): a learned query token reads the images and
-    the instruction and predicts the dataset's ``part.progress``, on samples with a text target only. ``0``
-    builds no head."""
+    the instruction and predicts the dataset's ``part.progress``. With recipe prompts it trains on the samples
+    that predict the subtask only, as the others are prompted with it; without (``use_pi05_action_prompt``,
+    or no recipe) on all samples. ``0`` builds no head."""
 
     # Knowledge insulation detaches VLM K/V from action-loss gradients (paper §III.B).
     knowledge_insulation: bool = True
@@ -209,10 +210,11 @@ class FineARTVLAConfig(PI05Config):
                 "Set train_expert_only=false, or disable both (text_loss_weight=0, "
                 "enable_fast_action_loss=false) to train only the action expert."
             )
-        if self.progress_loss_weight > 0 and (self.recipe is None or self.text_loss_weight <= 0):
+        if self.progress_loss_weight > 0 and self.recipe_prompts and self.text_loss_weight <= 0:
             raise ValueError(
-                "progress_loss_weight > 0 requires a recipe and text_loss_weight > 0: progress is trained on "
-                "the samples whose prompt does not already give the subtask."
+                "progress_loss_weight > 0 with a recipe requires text_loss_weight > 0: progress is trained on "
+                "the samples whose prompt does not already give the subtask. Without subtasks "
+                "(use_pi05_action_prompt=true) it trains on all samples."
             )
         if self.vlm_lora_rank < 0:
             raise ValueError(f"vlm_lora_rank must be >= 0, got {self.vlm_lora_rank}")
@@ -236,3 +238,8 @@ class FineARTVLAConfig(PI05Config):
             self.use_flex_attention or self.use_manual_attention or self.use_flashrt_adarms
         ):
             raise ValueError("KI attention and AdaRMS optimizations require knowledge_insulation=True")
+
+    @property
+    def recipe_prompts(self) -> bool:
+        """Whether the recipe renders the prompts, so action samples are prompted with their subtask."""
+        return self.recipe is not None and not self.use_pi05_action_prompt

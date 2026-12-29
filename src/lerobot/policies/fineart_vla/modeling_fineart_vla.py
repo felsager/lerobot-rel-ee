@@ -38,6 +38,7 @@ from lerobot.utils.constants import (
     ACTION_CODE_TOKEN_MASK,
     ACTION_TOKEN_MASK,
     ACTION_TOKENS,
+    LABELS_ONLY,
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_CAUSAL_MARKS,
     OBS_LANGUAGE_TOKENS,
@@ -869,6 +870,7 @@ class FineARTVLAPolicy(PI05Policy):
             batch.get("text_labels") is None
             and batch.get("predict_actions") is None
             and not getattr(self.config, "enable_fast_action_loss", False)
+            and "progress" not in self.loss_weights
         ):
             return super().forward(batch, reduction=reduction)
 
@@ -913,6 +915,10 @@ class FineARTVLAPolicy(PI05Policy):
     def _compute_losses(self, batch: dict[str, Tensor], reduction: str) -> dict[str, Tensor]:
         """Unweighted training losses that are enabled and that this batch has samples for."""
         predict_actions_t = batch.get("predict_actions")
+        labels_only = batch.get(LABELS_ONLY)
+        if predict_actions_t is None and labels_only is not None:
+            # Without recipe routing, labels-only samples (no demonstration) still train no actions.
+            predict_actions_t = ~labels_only.reshape(labels_only.shape[0], -1).bool().any(dim=1)
         weights = self.loss_weights
         # Compute the host-side action-routing decision once for both flow and FAST.
         predict_any = predict_actions_t is None or bool(predict_actions_t.any().item())
@@ -940,7 +946,7 @@ class FineARTVLAPolicy(PI05Policy):
                     f"required batch keys: {missing}."
                 )
 
-        if not run_flow and not run_fast and text_labels is None:
+        if not run_flow and not run_fast and text_labels is None and "progress" not in weights:
             # Both flow and text disabled — make this an obvious bug
             # rather than a silent zero loss.
             raise RuntimeError(
@@ -951,7 +957,11 @@ class FineARTVLAPolicy(PI05Policy):
 
         # Flow-only KI steps have no live gradient path through the prefix.
         suppress_prefix_grads = (
-            run_flow and text_labels is None and not run_fast and self.config.knowledge_insulation
+            run_flow
+            and text_labels is None
+            and not run_fast
+            and "progress" not in weights
+            and self.config.knowledge_insulation
         )
         prefix = self._embed_supervised_prefix(
             batch,
@@ -1020,19 +1030,20 @@ class FineARTVLAPolicy(PI05Policy):
     def _progress_loss(
         self, query_hidden: Tensor, text_labels: Tensor | None, batch: dict[str, Tensor], reduction: str
     ) -> Tensor:
-        """Progress binary cross-entropy (soft targets) over the samples with a text target.
+        """Progress binary cross-entropy (soft targets); with recipe prompts over the samples with a text target.
 
-        The others are prompted with the subtask, which gives the progress away.
+        With recipe prompts the others are prompted with the subtask, which gives the progress away.
         """
         target = batch.get(PART_PROGRESS)
-        if target is None or text_labels is None:
+        if target is None or (text_labels is None and self.config.recipe_prompts):
             raise ValueError(
-                f"progress_loss_weight > 0 needs the dataset column {PART_PROGRESS!r} and text labels."
+                f"progress_loss_weight > 0 needs the dataset column {PART_PROGRESS!r}, and text labels with a recipe."
             )
         logit = self._progress_logit(query_hidden)
         target = target.view(-1).to(logit.dtype)
         per_sample = functional.binary_cross_entropy_with_logits(logit, target, reduction="none")
-        return _reduce_action_loss(per_sample, (text_labels != -100).any(dim=1), reduction)
+        trained = None if text_labels is None else (text_labels != -100).any(dim=1)
+        return _reduce_action_loss(per_sample, trained, reduction)
 
     def _progress_logit(self, query_hidden: Tensor) -> Tensor:
         head = self.model.progress_head
@@ -1097,14 +1108,16 @@ class FineARTVLAPolicy(PI05Policy):
             )
 
         query_visible = None
-        if text_labels is not None and self.config.progress_loss_weight > 0:
-            batch_size, lang_len = text_labels.shape
+        if self.config.progress_loss_weight > 0:
+            batch_size = prefix_pad.shape[0]
             one = prefix_pad.new_ones((batch_size, 1))
             # The query reads the images and the prompt up to the first target token.
             query_visible = prefix_pad.bool().clone()
-            query_visible[:, non_fast_prefix_len - lang_len : non_fast_prefix_len] &= (
-                torch.cumsum(text_labels != -100, dim=1) == 0
-            )
+            if text_labels is not None:
+                lang_len = text_labels.shape[1]
+                query_visible[:, non_fast_prefix_len - lang_len : non_fast_prefix_len] &= (
+                    torch.cumsum(text_labels != -100, dim=1) == 0
+                )
             query_visible[:, non_fast_prefix_len:] = False
             query_visible = torch.cat([query_visible, one.bool()], dim=1)
             query = self.model.progress_query.to(prefix_embs.dtype).expand(batch_size, 1, -1)
