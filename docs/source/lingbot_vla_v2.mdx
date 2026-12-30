@@ -62,6 +62,11 @@ onto these slots, as JSON:
 - With no slot mapping, the raw features are taken as the 55-D canonical layout, as in the base checkpoint.
 - Relative actions are off by default. `--policy.use_relative_actions=true` subtracts the current state from the
   action, except for dims whose name contains an entry of `--policy.relative_exclude_joints` (default `["gripper"]`).
+- `--policy.use_relative_ee=true` takes 8-D `[x, y, z, qx, qy, qz, qw, gripper]` state and action and trains on each
+  chunk in the end-effector frame of the current state, as xyz + quaternion (`--policy.rotation_representation`,
+  default `quaternion`, the 7-D per-arm `end.position` layout): map `end.position` to dims 0-7 and
+  `effector.position` to 7-8. `--policy.state_slots='{}'` feeds the model no state; the state then only anchors the
+  relative actions.
 
 The postprocessor inverts the mapping, so `select_action` returns actions in your robot's raw action space.
 Fine-tuned checkpoints save the slot mappings and dataset statistics with their processors.
@@ -122,6 +127,7 @@ runs at inference.
 | --------------------------------------- | --------------------------- | -------------------------------------------------------------------------- |
 | `state_slots` / `action_slots`          | `null`                      | Raw spans to canonical slots (see above).                                  |
 | `use_relative_actions`                  | `false`                     | Train on actions relative to the current state.                            |
+| `use_relative_ee`                       | `false`                     | Train on 8-D EE action chunks in the EE frame of the current state.        |
 | `loss_type`                             | `L1_fm`                     | Flow-matching loss on the velocity.                                        |
 | `normalization_mapping`                 | `MEAN_STD` state and action | The RoboTwin checkpoint uses `QUANTILES`.                                  |
 | `train_expert_only`                     | `false`                     | Freeze the Qwen3-VL backbone and train the action expert only.             |

@@ -25,6 +25,7 @@ from lerobot.optim import (
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
+from lerobot.utils.rotation_representations import RotationRepresentation
 
 
 @dataclass
@@ -85,6 +86,10 @@ class LingbotVLAV2Config(PreTrainedConfig):
     # dims whose name contains one of ``relative_exclude_joints``.
     use_relative_actions: bool = False
     relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
+    # Relative EE: 8-D [xyz, qx, qy, qz, qw, gripper] action chunks in the EE frame of the current state.
+    use_relative_ee: bool = False
+    # Quaternion fills the canonical end-effector slot as pretrained: xyz + quaternion, 7 per arm.
+    rotation_representation: RotationRepresentation = RotationRepresentation.quaternion
     # Populated from the dataset at training time.
     action_feature_names: list[str] | None = None
 
@@ -234,6 +239,9 @@ class LingbotVLAV2Config(PreTrainedConfig):
         if self.moe_implementation != "fused":
             raise ValueError(f"moe_implementation must be 'fused', got {self.moe_implementation!r}.")
 
+        if self.use_relative_ee and self.use_relative_actions:
+            raise ValueError("use_relative_ee and use_relative_actions cannot both be set.")
+
         if self.n_action_steps > self.chunk_size:
             raise ValueError(
                 f"The chunk size is the upper bound for the number of action steps per model invocation. Got "
@@ -283,7 +291,8 @@ class LingbotVLAV2Config(PreTrainedConfig):
     def set_dataset_feature_metadata(self, features: dict[str, Any]) -> None:
         """Adopt the dataset's raw state shape (a fine-tuned base checkpoint would keep its 55-D one)."""
         state = dataset_to_policy_features(features).get(OBS_STATE)
-        if state is not None:
+        # With relative EE, make_policy already set the converted EE state shape.
+        if state is not None and not self.use_relative_ee:
             self.input_features = {**(self.input_features or {}), OBS_STATE: state}
 
     def validate_features(self) -> None:

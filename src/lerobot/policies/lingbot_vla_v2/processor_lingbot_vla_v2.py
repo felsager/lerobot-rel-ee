@@ -32,12 +32,15 @@ from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
+    AbsoluteEEActionsStep,
+    EEStateStep,
     PolicyAction,
     PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
     RelativeActionsProcessorStep,
+    RelativeEEActionsStep,
     TokenizerProcessorStep,
     load_pretrained_policy_processors,
     make_default_policy_processor_steps,
@@ -84,7 +87,7 @@ def _canonical_mask(
     return mask
 
 
-def _to_canonical(
+def to_canonical(
     raw: torch.Tensor, spans: dict[str, list[list[int]]], canonical_joints: dict[str, int], width: int
 ) -> torch.Tensor:
     """Gather the raw spans of each canonical joint into a zero-padded (..., width) fp32 vector."""
@@ -128,7 +131,7 @@ class LingbotVLAV2SlotMappingProcessorStep(ProcessorStep):
         state = new_obs[OBS_STATE]
         batch_size = state.shape[0]
 
-        new_obs[OBS_STATE] = _to_canonical(state, self.state_spans, self.canonical_joints, self.max_state_dim)
+        new_obs[OBS_STATE] = to_canonical(state, self.state_spans, self.canonical_joints, self.max_state_dim)
         state_mask = _canonical_mask(self.state_spans, self.canonical_joints, self.max_state_dim)
         action_mask = _canonical_mask(self.action_spans, self.canonical_joints, self.max_action_dim)
         new_obs["state_joint_mask"] = state_mask.to(state.device).expand(batch_size, -1)
@@ -136,7 +139,7 @@ class LingbotVLAV2SlotMappingProcessorStep(ProcessorStep):
 
         action = transition.get(TransitionKey.ACTION)
         if action is not None:
-            action = _to_canonical(action, self.action_spans, self.canonical_joints, self.max_action_dim)
+            action = to_canonical(action, self.action_spans, self.canonical_joints, self.max_action_dim)
             transition[TransitionKey.ACTION] = action
             new_obs["joint_mask"] = action_mask.to(action.device).expand(batch_size, action.shape[-2], -1)
         transition[TransitionKey.OBSERVATION] = new_obs
@@ -360,6 +363,9 @@ def make_lingbot_vla_v2_pre_post_processors(
         exclude_joints=config.relative_exclude_joints,
         action_names=config.action_feature_names,
     )
+    relative_ee_step = RelativeEEActionsStep(
+        enabled=config.use_relative_ee, state_frame=-1, rot_repr=config.rotation_representation
+    )
     steps = make_default_policy_processor_steps(config, dataset_stats)
     cameras = [key.removeprefix(f"{OBS_IMAGES}.") for key in config.image_features]
 
@@ -367,6 +373,8 @@ def make_lingbot_vla_v2_pre_post_processors(
         steps.rename_observations,
         steps.add_batch_dim,
         relative_step,
+        relative_ee_step,
+        EEStateStep(enabled=config.use_relative_ee, rot_repr=config.rotation_representation),
         steps.normalize,
         LingbotVLAV2SlotMappingProcessorStep(
             **_slot_spans(config),
@@ -397,6 +405,7 @@ def make_lingbot_vla_v2_pre_post_processors(
         ),
         steps.unnormalize,
         AbsoluteActionsProcessorStep(enabled=config.use_relative_actions, relative_step=relative_step),
+        AbsoluteEEActionsStep(enabled=config.use_relative_ee, relative_step=relative_ee_step),
         steps.to_cpu,
     ]
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)

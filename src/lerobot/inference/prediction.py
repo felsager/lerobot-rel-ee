@@ -102,8 +102,9 @@ def prepare_continuation(
         reanchored = reanchor_relative_ee_rtc_prefix(
             canonical, state, normalizer_step, device, rot_repr=relative_ee_step.rot_repr
         )
-        if reanchored.shape != model.shape:
-            raise ValueError("Re-anchored EE continuation must match the model action shape.")
+        # A policy whose model space is wider (LingBot's canonical slots) maps the narrower prefix itself.
+        if reanchored.shape[0] != model.shape[0] or reanchored.shape[1] > model.shape[1]:
+            raise ValueError("Re-anchored EE continuation must fit the model action shape.")
         model = reanchored
     elif relative_step is not None:
         if canonical is None or canonical.shape != model.shape or not torch.isfinite(canonical).all():

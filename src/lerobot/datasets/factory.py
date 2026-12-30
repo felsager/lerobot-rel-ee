@@ -128,8 +128,10 @@ def resolve_delta_timestamps(
 
 
 def _validate_relative_ee_dataset(cfg: TrainPipelineConfig, ds_meta: LeRobotDatasetMetadata) -> None:
-    if cfg.trainable_config.type not in {"act", "smolvla", "pi05", "fineart_vla"}:
-        raise ValueError("Relative EE training is supported for ACT, SmolVLA, π0.5, and FineART-VLA")
+    if cfg.trainable_config.type not in {"act", "smolvla", "pi05", "fineart_vla", "lingbot_vla_v2"}:
+        raise ValueError(
+            "Relative EE training is supported for ACT, SmolVLA, π0.5, FineART-VLA, and LingBot-VLA 2.0"
+        )
     if cfg.dataset.streaming and cfg.dataset.eval_split > 0.0:
         raise ValueError(
             "Relative EE with dataset.streaming=true requires dataset.eval_split=0: "

@@ -45,6 +45,28 @@ def _slot_kwargs(arm: list, effector: list) -> dict:
     return {"state_slots": _slots(OBS_STATE, arm, effector), "action_slots": _slots(ACTION, arm, effector)}
 
 
+def _ee_slots(key: str) -> dict[str, SlotMapping]:
+    """An 8-D [xyz, quaternion, gripper] robot: end.position from dims 0-7, effector.position from 7-8."""
+
+    def mapping(start, end):
+        return SlotMapping(origin_keys=[{key: {"start": start, "end": end}}])
+
+    return {f"{key}.end.position": mapping(0, 7), f"{key}.effector.position": mapping(7, 8)}
+
+
+def _ee_batch() -> tuple[dict, torch.Tensor]:
+    """Two observations with absolute EE states, and their absolute EE action chunks."""
+    g = torch.Generator().manual_seed(0)
+    poses = torch.randn(2, CHUNK + 1, 8, generator=g)
+    poses[..., 3:7] = torch.nn.functional.normalize(poses[..., 3:7], dim=-1)
+    obs = {
+        OBS_STATE: poses[:, 0],
+        CAMERA: torch.rand(2, 3, 32, 32, generator=g),
+        "task": ["pick up the cube"] * 2,
+    }
+    return obs, poses[:, 1:]
+
+
 def _ds_meta(dim: int) -> SimpleNamespace:
     """The dataset metadata make_policy reads: features and stats of a ``dim``-D robot."""
     names = [f"joint_{i}" for i in range(dim - 1)] + ["gripper"]
@@ -319,6 +341,90 @@ def test_labels_only_frames_train_no_actions(tiny_backbone):
     mixed = action_loss([0, 1], torch.tensor([[True], [False]]))
     assert mixed == pytest.approx(action_loss([1], torch.tensor([[False]])), rel=1e-4)
     assert action_loss([0, 1], torch.tensor([[True], [True]])) == 0
+
+
+@pytest.mark.parametrize("proprio", [True, False], ids=["proprio", "no_proprio"])
+def test_relative_ee_quaternion_round_trip_and_reload(tiny_backbone, tmp_path, proprio):
+    """8-D [xyz, quaternion, gripper] robot with relative EE: end.position 0-7 and effector 7-8 round-trip to the
+    absolute poses, train, and a saved checkpoint reloads with its EE steps wired for inference. Without
+    state slots the model sees no state, which then only anchors the relative actions."""
+    from lerobot.processor import AbsoluteEEActionsStep, RelativeEEActionsStep
+    from lerobot.processor.relative_ee_action_processor import quat_to_rotmat
+
+    state_slots = _ee_slots(OBS_STATE) if proprio else {}
+    cfg = _tiny_config(
+        tiny_backbone, use_relative_ee=True, state_slots=state_slots, action_slots=_ee_slots(ACTION)
+    )
+    meta = _ds_meta(8)
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    assert cfg.input_features[OBS_STATE].shape == (8,)
+
+    obs, actions = _ee_batch()
+    processed = preprocessor({**obs, ACTION: actions})
+    assert (processed[OBS_STATE].abs().sum() > 0) == proprio
+    absolute = postprocessor(processed[ACTION])
+    torch.testing.assert_close(absolute[..., :3], actions[..., :3], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(absolute[..., 7], actions[..., 7], atol=1e-4, rtol=1e-4)
+    rotations = quat_to_rotmat(absolute[..., 3:7]), quat_to_rotmat(actions[..., 3:7])
+    torch.testing.assert_close(*rotations, atol=1e-4, rtol=1e-4)
+
+    loss, _ = policy.forward(processed)
+    assert torch.isfinite(loss)
+    for obj in (policy, preprocessor, postprocessor):
+        obj.save_pretrained(tmp_path)
+    cfg = PreTrainedConfig.from_pretrained(tmp_path)
+    cfg.pretrained_path = tmp_path
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, postprocessor = make_pre_post_processors(cfg, pretrained_path=tmp_path)
+    assert any(isinstance(s, RelativeEEActionsStep) and s.enabled for s in preprocessor.steps)
+    assert any(isinstance(s, AbsoluteEEActionsStep) and s.relative_step for s in postprocessor.steps)
+    policy.reset()
+    action = postprocessor(policy.select_action(preprocessor(obs)))
+    assert action.shape == (2, 8)
+    torch.testing.assert_close(action[:, 3:7].norm(dim=-1), torch.ones(2))
+
+
+def test_relative_ee_rtc_continuation(tiny_backbone):
+    """Guided RTC with relative EE: the leftover is re-anchored in the 8-D raw space and the policy maps it onto
+    its canonical slots."""
+    from lerobot.inference import ExecutionMode
+    from lerobot.inference.prediction import chunk_inference_context, prepare_continuation
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from lerobot.processor import NormalizerProcessorStep, RelativeEEActionsStep
+
+    cfg = _tiny_config(
+        tiny_backbone,
+        use_relative_ee=True,
+        state_slots={},
+        action_slots=_ee_slots(ACTION),
+        rtc_config=RTCConfig(execution_horizon=CHUNK),
+    )
+    meta = _ds_meta(8)
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    relative_ee = next(s for s in preprocessor.steps if isinstance(s, RelativeEEActionsStep))
+    normalizer = next(s for s in preprocessor.steps if isinstance(s, NormalizerProcessorStep))
+    obs = {key: value[:1] for key, value in _ee_batch()[0].items()}
+
+    with chunk_inference_context(ExecutionMode.RTC_GUIDED):
+        model_actions = policy.predict_action_chunk(preprocessor(obs))
+        canonical = postprocessor(model_actions.clone())
+        prepared = preprocessor(obs)
+        prefix = prepare_continuation(
+            model_actions[0],
+            canonical[0],
+            model_action_dim=cfg.max_action_dim,
+            horizon=CHUNK,
+            device="cpu",
+            relative_step=None,
+            relative_ee_step=relative_ee,
+            normalizer_step=normalizer,
+        )
+        assert prefix.shape == (CHUNK, 8)
+        guided = policy.predict_action_chunk(prepared, inference_delay=1, prev_chunk_left_over=prefix)
+    assert guided.shape == (1, CHUNK, cfg.max_action_dim)
+    assert torch.isfinite(postprocessor(guided)).all()
 
 
 def test_default_image_settings_match_upstream(tiny_backbone):

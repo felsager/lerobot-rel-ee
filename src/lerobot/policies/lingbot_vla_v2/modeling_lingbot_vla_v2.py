@@ -63,7 +63,7 @@ from .model_core.utils import (
     our_sdpa_attention_forward,
 )
 from .model_core.video_teacher import load_video_teacher, video_input
-from .processor_lingbot_vla_v2 import TEACHER_IMAGES
+from .processor_lingbot_vla_v2 import TEACHER_IMAGES, to_canonical
 
 logger = logging.getLogger(__name__)
 
@@ -2271,10 +2271,18 @@ class LingbotVLAV2Policy(PreTrainedPolicy):
         RTC args (from the rollout RTC engine): ``prev_chunk_left_over`` is the
         normalized leftover prefix of the previous chunk (already truncated to the
         execution horizon); ``inference_delay`` is the chunk's reaction lag in action
-        steps. Passing ``None`` (default) reproduces the plain unguided sampling.
+        steps. Passing ``None`` (default) reproduces the plain unguided sampling. A prefix in
+        the raw normalized action space (a re-anchored relative EE one) is mapped onto the slots.
         """
         self.eval()
         images, img_masks, lang_tokens, lang_masks, state, image_grid_thw = self._extract_model_inputs(batch)
+        if prev_chunk_left_over is not None and prev_chunk_left_over.shape[-1] != self.config.max_action_dim:
+            prev_chunk_left_over = to_canonical(
+                prev_chunk_left_over,
+                self.config.slot_spans(ACTION),
+                self.config.canonical_joints,
+                self.config.max_action_dim,
+            )
         actions = self.model.sample_actions(
             images,
             img_masks,
