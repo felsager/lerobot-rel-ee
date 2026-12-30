@@ -27,7 +27,7 @@ import torch
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config, SlotMapping
-from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.utils.constants import ACTION, LABELS_ONLY, OBS_LANGUAGE_TOKENS, OBS_STATE
 from tests.utils import skip_if_package_missing
 
 CAMERA = "observation.images.camera_top"
@@ -297,6 +297,28 @@ def test_finetune_save_reload_select_action(tiny_backbone, tmp_path, device):
     action = _select_action(policy, preprocessor, postprocessor, 6, device)
     assert action.shape == (2, 6)
     assert torch.isfinite(action).all()
+
+
+def test_labels_only_frames_train_no_actions(tiny_backbone):
+    """A labels-only frame (no demonstration) adds nothing to the action loss: a batch with one gives the other
+    frame's loss alone, and an all labels-only batch gives zero."""
+    cfg = _tiny_config(tiny_backbone, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
+    meta = _ds_meta(7)
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, _ = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    g = torch.Generator().manual_seed(1)
+    noise, time = torch.randn(2, CHUNK, cfg.max_action_dim, generator=g), torch.rand(2, generator=g)
+
+    def action_loss(rows, labels_only):
+        raw = _raw_batch(7)
+        batch = {key: value[rows] for key, value in raw.items() if key != "task"}
+        batch = preprocessor({**batch, "task": [raw["task"][i] for i in rows], LABELS_ONLY: labels_only})
+        return policy.forward({**batch, "noise": noise[rows], "time": time[rows]})[1]["l1_loss"]
+
+    policy.eval()
+    mixed = action_loss([0, 1], torch.tensor([[True], [False]]))
+    assert mixed == pytest.approx(action_loss([1], torch.tensor([[False]])), rel=1e-4)
+    assert action_loss([0, 1], torch.tensor([[True], [True]])) == 0
 
 
 def test_default_image_settings_match_upstream(tiny_backbone):

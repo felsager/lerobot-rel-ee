@@ -35,7 +35,13 @@ from lerobot.policies.common.flow_matching import FlowConvention, make_flow_matc
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.policies.utils import populate_queues
-from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.utils.constants import (
+    ACTION,
+    LABELS_ONLY,
+    OBS_LANGUAGE_ATTENTION_MASK,
+    OBS_LANGUAGE_TOKENS,
+    OBS_STATE,
+)
 from lerobot.utils.import_utils import require_package
 
 from .configuration_lingbot_vla_v2 import LingbotVLAV2Config as LeRobotLingbotVLAV2Config
@@ -2205,10 +2211,15 @@ class LingbotVLAV2Policy(PreTrainedPolicy):
 
         dims = (1, 2) if reduction == "none" else None
         joint_mask = batch.get("joint_mask")
-        if joint_mask is not None:
-            loss_vla = (losses * joint_mask).sum(dim=dims) / joint_mask.sum(dim=dims).clamp(min=1)
-        else:
-            loss_vla = losses[:, :, :action_dim].mean(dim=dims)
+        if joint_mask is None:
+            joint_mask = torch.zeros_like(losses)
+            joint_mask[..., :action_dim] = 1
+        labels_only = batch.get(LABELS_ONLY)
+        if labels_only is not None:
+            # Labels-only frames are no demonstration: they train no actions.
+            demo = ~labels_only.reshape(labels_only.shape[0], -1).bool().any(dim=1)
+            joint_mask = joint_mask * demo.to(joint_mask.device)[:, None, None]
+        loss_vla = (losses * joint_mask).sum(dim=dims) / joint_mask.sum(dim=dims).clamp(min=1)
 
         loss_dict: dict = {
             "l1_loss" if self.config.loss_type == "L1_fm" else "l2_loss": loss_vla.mean().item()
