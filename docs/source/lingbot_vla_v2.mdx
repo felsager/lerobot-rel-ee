@@ -112,7 +112,7 @@ frozen teachers (LingBot-Depth with MoGe-2, and DINO-Video) with upstream's loss
 logged as `depth_loss`, `future_depth_loss`, `current_video_loss` and `future_video_loss`.
 
 The teachers are downloaded on the first training step (about 3 GB from `robbyant/lingbot-vla-v2-6b` and
-`Ruicheng/moge-2-vitb-normal`), take about 2 GB of GPU memory and add roughly 130 ms per sample to each step.
+`microsoft/moge-2-vitb-normal`), take about 2 GB of GPU memory and add roughly 130 ms per sample to each step.
 Each sample also loads the frame `chunk_size - 1` steps ahead, which the future targets need. Nothing extra
 runs at inference.
 
@@ -220,7 +220,7 @@ Distillation training downloads three frozen teachers under their own licenses (
 
 | Teacher       | Weights                                      | License                                                                           |
 | ------------- | -------------------------------------------- | --------------------------------------------------------------------------------- |
-| MoGe-2        | `Ruicheng/moge-2-vitb-normal`                | MIT                                                                               |
+| MoGe-2        | `microsoft/moge-2-vitb-normal`               | CC BY-NC-SA 4.0 (weights moved there 2026-12-11)                                  |
 | LingBot-Depth | `robbyant/lingbot-vla-v2-6b` (`depth/`)      | Apache-2.0                                                                        |
 | DINO-Video    | `robbyant/lingbot-vla-v2-6b` (`dino_video/`) | [DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md) |
 

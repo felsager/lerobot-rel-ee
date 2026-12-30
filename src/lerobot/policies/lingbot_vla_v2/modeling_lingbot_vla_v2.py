@@ -1941,7 +1941,7 @@ class FlowMatchingV2(FlowMatchingV1):
 
 # Teacher weights: (align_params section, local-path key, Hub repo, file).
 TEACHER_FILES = {
-    "moge": ("depth", "moge_path", "Ruicheng/moge-2-vitb-normal", "model.pt"),
+    "moge": ("depth", "moge_path", "microsoft/moge-2-vitb-normal", "model.pt"),
     "morgbd": ("depth", "morgbd_path", "robbyant/lingbot-vla-v2-6b", "depth/model.pt"),
     "video": ("video", "ckpt_path", "robbyant/lingbot-vla-v2-6b", "dino_video/teacher_step_10000.pth"),
     "video_config": ("video", "config_path", "robbyant/lingbot-vla-v2-6b", "dino_video/config.yaml"),
